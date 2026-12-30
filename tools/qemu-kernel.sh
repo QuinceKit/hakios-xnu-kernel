@@ -21,6 +21,9 @@
 #     --defconfig NAME  the boot arguments of arch/arm64/configs/NAME_defconfig (tools/defconfig.py --list), before
 #                       --boot-args', which replace one of the same name
 #     --ramdisk FILE    a disk image the kernel gets as /dev/md0 (its root: --boot-args rd=md0)
+#     --resident FILE   a disk image carried in the payload as the loader's resident one: it is /dev/md0, the first root,
+#                       and --ramdisk is then /dev/md1 (a boot of Darwin with its system image on --disk: FILE is
+#                       flashboot.apfs, --ramdisk root26-darwin.apfs, --boot-args "rd=md0 root_apfs=rvblk0")
 #     --identity FILE   which iPhone Darwin is told it is, carried in the payload as ./bench carries it
 #                       (BENCH_IDENTITY): an iPhone's DeviceTree.bin, or a blob arch/arm64/boot/mkidentity.py --blob
 #                       made; for a loader built without one (arch/arm64/boot/src/identity_given.c). Not for --image:
@@ -32,6 +35,7 @@
 #     --qemu ARGS       more for QEMU: devices, e.g. --qemu "-device virtio-keyboard-device" (the kernel's virtio
 #                       drivers take the MMIO transports: "-device virtio-*-device", not the PCI ones)
 #     --quiet           no -v
+#     --no-internet     the machine's network reaches nothing outside QEMU (--forward's ports still work)
 #     --forward H:G     the machine's TCP port G reachable as port H of this machine (QEMU's own network)
 #     --then COMMAND    run COMMAND here while it types, and wait for it before the --after wait (its output
 #                       is printed): e.g. curl to a --forward port
@@ -67,8 +71,8 @@ HAKIOS=$HERE
 export HAKIOS
 # shellcheck source=../build.config.qemu
 source "$HERE/${QEMU_BUILD_CONFIG:-build.config.qemu}"
-until_text='Waiting on <dict|panic\(' seconds=300 screen='' log=$PWD/qemu-kernel.log args='' defconfig='' ramdisk='' cpus=1 verbose=-v extra=() typed='' after=5 forward='' then='' monitor='' qmp='' disk='' audio='' interactive='' display=none
-with_devices=1 image='' identity=''
+until_text='Waiting on <dict|panic\(' seconds=300 screen='' log=$PWD/qemu-kernel.log args='' defconfig='' ramdisk='' cpus=1 verbose=-v extra=() typed='' after=5 forward='' restrict='' then='' monitor='' qmp='' disk='' audio='' interactive='' display=none
+with_devices=1 image='' identity='' resident=''
 while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
 	case $1 in
 	--image) image=$(absolute "$2" 1) || exit 1; shift 2 ;;
@@ -81,6 +85,7 @@ while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
 	--boot-args) args=$2; shift 2 ;;
 	--defconfig) defconfig=$("$HERE/tools/defconfig.py" "$2") || exit 1; shift 2 ;;
 	--ramdisk) ramdisk=$(absolute "$2" 1) || exit 1; shift 2 ;;
+	--resident) resident=$(absolute "$2" 1) || exit 1; shift 2 ;;
 	--identity) identity=$(absolute "$2" 1) || exit 1; shift 2 ;;
 	--disk) disk=$(absolute "$2" 1) || exit 1; shift 2 ;;
 	--audio) audio=$(absolute "$2" 0); shift 2 ;;
@@ -88,6 +93,7 @@ while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
 	--qemu) read -ra extra <<< "$2"; shift 2 ;;
 	--quiet) verbose=''; shift ;;
 	--no-devices) with_devices=''; shift ;;
+	--no-internet) restrict=,restrict=on; shift ;;
 	--forward) forward=",hostfwd=tcp:127.0.0.1:${2%%:*}-:${2##*:}"; shift 2 ;;
 	--then) then=$2; shift 2 ;;
 	--monitor) monitor=$(absolute "$2" 0); shift 2 ;;
@@ -98,11 +104,11 @@ while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
 	esac
 done
 [ $# -eq 1 ] || { [ -n "$image" ] && [ $# -eq 0 ]; } || die "usage: tools/qemu-kernel.sh [options] KERNEL, or [options] --image FILE"
-[ -z "$image" ] || [ -z "$identity$ramdisk$defconfig$args" ] ||
-	die "--image boots the image as it is: no --boot-args, --defconfig, --ramdisk or --identity (tools/image.py personalize gives it an identity)"
+[ -z "$image" ] || [ -z "$identity$ramdisk$resident$defconfig$args" ] ||
+	die "--image boots the image as it is: no --boot-args, --defconfig, --ramdisk, --resident or --identity (tools/image.py personalize gives it an identity)"
 # (the kernel's drivers speak virtio 1.0, which QEMU's MMIO transports offer when not forced to the legacy one)
 devices=()
-[ -z "$with_devices" ] || devices=(-global virtio-mmio.force-legacy=false -netdev "user,id=net0$forward" -device 'virtio-net-device,netdev=net0'
+[ -z "$with_devices" ] || devices=(-global virtio-mmio.force-legacy=false -netdev "user,id=net0$restrict$forward" -device 'virtio-net-device,netdev=net0'
 	-device virtio-keyboard-device -device virtio-tablet-device)
 if [ -n "$audio" ]; then
 	[ ${#devices[@]} -gt 0 ] || devices=(-global virtio-mmio.force-legacy=false)
@@ -147,7 +153,7 @@ else
 	# the console on the screen too only for a picture of it: in QEMU each line scrolls the whole framebuffer
 	cmdline="$verbose cpus=$cpus${screen:+ console_screen=1}${with_devices:+ virtio_net=1 virtio_input=1}${disk:+ virtio_blk=1}${audio:+ virtio_sound=1}${defconfig:+ $defconfig} $args"
 	python3 "$HERE/arch/arm64/boot/mkpayload.py" -o "$W/payload.bin" kernel="$kernel" ${ramdisk:+ramdisk="$ramdisk"} \
-		${identity:+identity="$identity"} "--cmdline=${cmdline# }" > /dev/null || die "no payload"
+		${resident:+resident="$resident"} ${identity:+identity="$identity"} "--cmdline=${cmdline# }" > /dev/null || die "no payload"
 fi
 cp "${firmware%CODE.fd}VARS.fd" "$W/vars.fd" 2> /dev/null || truncate -s 64M "$W/vars.fd"
 [ -n "$monitor" ] || monitor=$W/monitor
