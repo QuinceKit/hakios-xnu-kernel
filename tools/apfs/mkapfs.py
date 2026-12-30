@@ -137,6 +137,14 @@ def read_tree(path, name=''):
     return None                         # device nodes, FIFOs, sockets: /dev is devfs
 
 
+def no_shared_write(node):
+    """Take the group's and the others' write permission off a tree (but for sticky directories, /tmp's kind)."""
+    if not stat.S_ISLNK(node.mode) and not node.mode & stat.S_ISVTX:
+        node.mode &= ~0o022
+    for child in node.children.values():
+        no_shared_write(child)
+
+
 def apply_manifest(root, manifest):
     for raw in open(manifest, 'rb'):
         fields = raw.rstrip(b'\n').split(b'\t')
@@ -907,6 +915,8 @@ def main():
     ap.add_argument('--plain', action='append', default=[], help='with -z: never compress what is under this directory')
     ap.add_argument('--time', type=int, default=1683900000, help='every timestamp, in seconds')
     ap.add_argument('--slack', type=int, default=256, help='free blocks to leave (at least)')
+    ap.add_argument('--no-shared-write', action='store_true',
+                    help='no write permission for group and others: for a tree on NTFS or FAT, which has it on everything')
     ap.add_argument('volumes', nargs='+', help='NAME=DIR[,manifest=FILE]')
     args = ap.parse_args()
     vols = []
@@ -915,6 +925,8 @@ def main():
         name, _, rest = spec.partition('=')
         parts = rest.split(',')
         root = read_tree(parts[0])
+        if args.no_shared_write:
+            no_shared_write(root)
         for opt in parts[1:]:
             k, _, val = opt.partition('=')
             if k == 'manifest':
