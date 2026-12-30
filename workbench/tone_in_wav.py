@@ -5,14 +5,26 @@ the part that is not silence, and has to be within 2% of the one asked for.
 
     workbench/tone_in_wav.py FILE HZ
 """
+import io
+import struct
 import sys
 import wave
 from array import array
 
 
+def finished(data):
+    """The WAV file's bytes with its lengths filled in, where whoever wrote it did not come back to do so: QEMU's
+    wav back end leaves both 0 when it is stopped (its header is 44 bytes, the samples after it)."""
+    if len(data) > 44 and data[:8] == b'RIFF\0\0\0\0' and data[36:44] == b'data\0\0\0\0':
+        return data[:4] + struct.pack('<I', len(data) - 8) + data[8:40] + struct.pack('<I', len(data) - 44) + data[44:]
+    return data
+
+
 def tone(path):
     """The frequency of the sound in a 16-bit WAV file's first channel, and how many seconds of it there are."""
-    with wave.open(path, 'rb') as w:
+    with open(path, 'rb') as f:
+        data = finished(f.read())
+    with wave.open(io.BytesIO(data), 'rb') as w:
         if w.getsampwidth() != 2:
             raise ValueError(f"{path}: {8 * w.getsampwidth()}-bit samples, not 16")
         rate, channels = w.getframerate(), w.getnchannels()

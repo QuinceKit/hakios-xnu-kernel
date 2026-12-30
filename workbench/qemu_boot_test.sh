@@ -354,7 +354,7 @@ open(sys.argv[2], "wb").write(re.sub(rb"memory: free [^\n]*\(anybody\)\n|net: so
 check "the loader takes the kernel and jumps to it" grep -aq "jumping to" "$log"
 check "the kernel starts and says its version" grep -aq "^Darwin Kernel Version" "$log"
 check "it finds the emulator's board" grep -aq "^board: qemu-virt" "$log"
-check "its second processor joins it" grep -aq "2 processors running" "$log"
+check "its second processor joins it" grep -aqE "^  processors 2[[:space:]]*$" "$log"
 check "its network card becomes en0, link up" grep -aq "en0 attached on QEMU's virtio network device.*link up" "$log"
 check "both input devices are found" test "$(sed -n '1,/a shell on the console/p' "$log" | grep -ac "virtio-input: device in slot")" = 2
 check "the root is mounted from the RAM disk" grep -aq 'apfs: volume 0 "Root"' "$log"

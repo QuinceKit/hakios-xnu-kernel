@@ -73,6 +73,15 @@ class ToneInWav(unittest.TestCase):
         write_wav(self.path, 1000, 1.0, rate=48000, channels=1)
         self.assertEqual(tone_in_wav.main(['tone_in_wav', str(self.path), '1000']), 0)
 
+    def test_a_file_whose_lengths_were_never_written_is_read(self):
+        # (as QEMU leaves it when it is stopped)
+        write_wav(self.path, 440, 1.0)
+        data = bytearray(self.path.read_bytes())
+        data[4:8] = data[40:44] = bytes(4)
+        self.path.write_bytes(data)
+        self.assertEqual(tone_in_wav.main(['tone_in_wav', str(self.path), '440']), 0)
+        self.assertEqual(tone_in_wav.main(['tone_in_wav', str(self.path), '500']), 1)
+
 
 class ScreenShowsDraw(unittest.TestCase):
     def setUp(self):
