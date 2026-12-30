@@ -19,7 +19,9 @@ source "$RN/userland/env.sh"
 sed_inplace() {
 	if [ "$(uname -s)" = Darwin ]; then sed -i '' "$@"; else sed -i "$@"; fi
 }
-T=$IOS/root26-darwin-tree
+# (STAGE=DIR: where the image's tree is put together; its modes go into the image, so not on NTFS or FAT, where every file
+# is everybody's to write and dropbear refuses its keys)
+T=${STAGE:-$IOS/root26-darwin-tree}
 JOBS=${JOBS-"
 	com.apple.notifyd com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.system com.apple.logd
 	com.apple.syslogd com.apple.distnoted.xpc.daemon com.apple.diagnosticd com.apple.fseventsd
@@ -44,6 +46,9 @@ JOBS=${JOBS-"
 # image on /hakios and starts init): static, without libc or dyld (libmini)
 CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
 LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
+# (by ld64 where there is one, as the libraries are, whichever linker the kernel was built with: ld64.lld's static program is
+# one the kernel does not run, "namespace 9 code 0x1")
+[ "$DARWIN_LLD" = 1 ] || LD="$LD --ld-path=$DARWIN_LD"
 $CC -I"$RN/../lib/libmini" -c "$RN/../lib/libmini/mini.c" -o "$OBJ/mini.o"
 $CC -c "$RN/../lib/libmini/start.S" -o "$OBJ/start.o"
 for prog in init stage0 child var_store to_bench; do
@@ -199,6 +204,8 @@ sed_inplace -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\
 # done the way iOS 26's SetupAssistant and SpringBoard read it (with iOS 16.5's file unlocking started
 # Setup.app, whose screen the software renderer cannot draw)
 cp -r "$US/var" "$T/var"
+# EXTRA_VAR=DIR: more files for /private/var, or others in place of ours (an emulator's preferences, say)
+[ -z "${EXTRA_VAR:-}" ] || cp -r "$EXTRA_VAR/." "$T/var/"
 # SETUP=1 (the default): no purplebuddy state at all, so a new data volume starts with the setup assistant as an
 # iPhone does -- with boot-arg setup=1, which lets SpringBoard show it (inject26.c); SETUP=0: marked done, as before
 if [ "${SETUP:-1}" = 1 ]; then
