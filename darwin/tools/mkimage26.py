@@ -27,6 +27,9 @@ the jobs are in /System/Library/LaunchDaemons itself and in the launchd job cach
 System/Library/xpc/launchd.plist; without it /System/Library/LaunchDaemons leads to /hakios/LaunchDaemons,
 as on 16.5 (enough for the restore-mode boot of the first probes, not for a normal one).
 
+EXTRA_APPS="DIR.app ...": applications of one's own, into /Applications with the system's (arm64, signed already).
+LEAVE_OUT_APPS="NAME ...": more of the system's applications that --prune leaves out.
+
 PACSTRIP=FILE: the pacstrip the arm64e files go through, by default arch/arm64/tools/pacstrip (darwin/userland/env.sh builds it).
 """
 import importlib.util
@@ -82,6 +85,7 @@ MIN_FILES = ['usr/lib/dyld', 'sbin/launchd', 'bin/ps', 'bin/df', 'usr/bin/uname'
 # draws it: SpringBoard shows it with boot-arg setup=1 on a new data volume (userland/src/inject26.c).
 PRUNED_APPS = ('Bridge', 'SOSBuddy', 'Diagnostics', 'DiagnosticsService', 'SequoiaTranslator',
                'ContinuityCaptureShieldUI')
+PRUNED_APPS += tuple(os.environ.get('LEAVE_OUT_APPS', '').split())
 # What cannot work on this phone and is big (Darwin 27's image is 4.59 GB with the rules above, over the
 # 4 GiB - 1 that fastboot can send in one download): the RAW camera's neural networks, Metal portrait
 # filters, the A13 camera ISP's firmware, DriverKit
@@ -121,6 +125,17 @@ METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/', 'System/Li
                   'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNeuralNetwork.framework/',
                   'System/Library/PrivateFrameworks/GPUToolsReplay.framework/')
 METAL = False
+# ... and whole directories of resources the same rules leave out: SpringBoard's Spotlight model manager
+# (PRSModelManager loadCannedModels, in SpotlightServices) makes a URL of each of its canned CoreML models' paths at
+# its start, and with the models left out SpringBoard died of the nil path ("-[NSURL initFileURLWithPath:]: nil string
+# parameter", Pixel 7 Pro, 2026-11-27): Spotlight's root assets (spotlight_l2, spotlight_l3_ios, usr_model,
+# suggestions_blending) and its English ones (the query understanding and classifier models), 33 MB before compression.
+KEPT_DIRS = ('System/Library/PrivateFrameworks/SpotlightResources.framework/RequiredAssets_root.bundle/',
+             'System/Library/PrivateFrameworks/SpotlightResources.framework/RequiredAssets_en.bundle/',
+             # ContextKit's own asset (98 MB): without it com.apple.siri.context answers duetexpertd's screen-time
+             # categories with "Feature is disabled or unavailable" (Code=7), duetexpertd retrieves "no valid category
+             # mappings", and SpringBoard's App Library gets a nil category map: its folders stay empty (Pixel 7 Pro, ic15).
+             'System/Library/PreinstalledAssetsV2/RequiredByOs/com_apple_MobileAsset_ContextKit/')
 # --metal is the image for the flash, with 8.4 GB of room (SYSTEM_END) rather than a RAM disk's: there the frameworks'
 # resources go in whole -- the machine-learning models, the .bin and .dat tables and whatever is bigger than SMALL,
 # which select-system.py leaves out for the RAM disk -- but for sound and video and other languages' strings (about
@@ -267,7 +282,7 @@ def selection(minimal):
                 rel = 'Applications/' + rel[len(sel.STAGED_APPS):]
             elif rel.startswith('private/var/'):
                 continue
-            if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
+            if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or rel.startswith(KEPT_DIRS) or \
                     (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
                     (METAL and flash_resource(sel, rel)):
                 chosen.append((rel, full))
@@ -313,6 +328,37 @@ def english_lprojs():
             if os.path.isdir(bundle) and not os.path.lexists(dst):
                 os.makedirs(dst)
                 made += 1
+    return made
+
+
+def cryptex_links():
+    """Each file of the OS cryptex (but the cache) under its own path on the system volume too, where that has
+    nothing. dyld finds a cryptex's loose libraries (/usr/lib/libobjc-trampolines.dylib, which Objective-C loads
+    on demand, ...) through the cryptex root its ignition sets up -- a stage left out at ignition_level=1, the
+    level this kernel boots with (no Preboot to find). Seen on the Pixel: every process that needed one aborted
+    ("couldn't dlopen libobjc-trampolines.dylib ... not in dyld cache"). A link, relative, never through a
+    directory that leads out of the tree."""
+    root = os.path.realpath(WORK)
+    base = os.path.join(WORK, 'System/Cryptexes/OS')
+    made = 0
+    for top, dirs, files in os.walk(base):
+        rel_top = os.path.relpath(top, base)
+        if rel_top == 'System/Library/Caches' or rel_top.startswith('System/Library/Caches/'):
+            dirs[:] = []
+            continue
+        for name in files + [d for d in dirs if os.path.islink(os.path.join(top, d))]:
+            rel = os.path.normpath(os.path.join(rel_top, name))
+            if rel == '.done':
+                continue
+            dst = os.path.join(WORK, rel)
+            parent = os.path.dirname(dst)
+            if os.path.lexists(dst):
+                continue
+            os.makedirs(parent, exist_ok=True)
+            if not os.path.realpath(parent).startswith(root + os.sep) and os.path.realpath(parent) != root:
+                continue
+            os.symlink(os.path.relpath(os.path.join(base, rel), parent), dst)
+            made += 1
     return made
 
 
@@ -646,6 +692,12 @@ def main():
         stock_wallpapers()
         if os.environ.get('WALLPAPER', 'stock') != 'stock':
             default_wallpaper()
+    for app in os.environ.get('EXTRA_APPS', '').split():
+        app = app.rstrip('/')
+        if not os.path.isfile(app + '/Info.plist'):
+            sys.exit(f'mkimage26: EXTRA_APPS: {app} has no Info.plist')
+        shutil.copytree(app, os.path.join(WORK, 'Applications', os.path.basename(app)), symlinks=True)
+        print(f'mkimage26: {os.path.basename(app)} in /Applications')
     if PRUNE:
         trim_emoji()
     if not minimal:
@@ -655,6 +707,16 @@ def main():
         if name.endswith(('.symbols', '.atlas')):
             continue
         os.link(os.path.join(CACHE, name), os.path.join(WORK, CACHE_DIR, name))
+    # The cache where dyld's ignition finds it on the system volume as well. Its normal way, at ignition_level 5,
+    # starts with the Preboot volume, which it finds by role (vfs.generic.apfs.edt_fstab): this kernel has no
+    # such thing, and the Pixel run stops there ("failed to lookup preboot: 25"). At ignition_level=1 the stages
+    # for Preboot and the cryptexes are left out and dyld looks for System/Library/Caches/com.apple.dyld/ on the
+    # system volume (seen on the phone, 2026-11-27): the cryptex's directory, under that name.
+    sys_cache = os.path.join(WORK, 'System/Library/Caches/com.apple.dyld')
+    if not os.path.lexists(sys_cache):
+        os.makedirs(os.path.dirname(sys_cache), exist_ok=True)
+        os.symlink('../../Cryptexes/OS/System/Library/Caches/com.apple.dyld', sys_cache)
+    print(f'mkimage26: {cryptex_links()} files of the OS cryptex linked where the system volume has nothing')
     # SAPD_DIR (tools/sapd/build-ios.sh output): the on-phone SAP/Mescal signer (components/apple-id/src/inject_mescal.m POSTs to it at
     # 127.0.0.1:8099). sapd and its 37 MB SAP asset cache are too big for the RAM ramdisk (the loader's
     # kernel+ramdisk download buffer is 62 MB), so they ride here on the darwin flash instead. The system part
@@ -676,7 +738,11 @@ def main():
             print(f'mkimage26: SAPD_DIR={sapd_dir} has no sapd-ios/sap-cache; sapd left out', file=sys.stderr)
     print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
           f'.lproj directories, cache from {CACHE}')
-    subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
+    # (a tree on NTFS or FAT: every file and / itself is everybody's to write, and dropbear, for one, refuses that)
+    shared = ['--no-shared-write'] if os.stat(WORK).st_mode & 0o002 else []
+    # (beside the image and then in its place: a machine that runs from the old one keeps it)
+    subprocess.run([sys.executable, APFS, '-z', *shared, '-o', out[0] + '.new', 'System=' + WORK], check=True)
+    os.replace(out[0] + '.new', out[0])
     if os.path.getsize(out[0]) > 0xffffffff:
         if not METAL:
             raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
