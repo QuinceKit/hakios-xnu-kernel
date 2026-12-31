@@ -1313,6 +1313,9 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
  * pieces took the big cores from the preview's for the seconds after (28.11). Here the frame's raw words are copied and
  * the photograph made at utility QoS, the frames going on: 5 of some 92 frames lost in the 3 s after the shutter, where
  * at user-initiated (the photograph in 0.45-0.9 s rather than 1-2.9) it was 12 and 24; the stream's stop waits for it.
+ *
+ * A computer's camera gives a picture that is only made larger. On emulated processors, which the preview keeps busy, that
+ * took 27 to 39 s at utility, and the Camera app did nothing else meanwhile: there it is made at user-initiated.
  */
 struct still_job {
 	struct stream *s;
@@ -1323,12 +1326,18 @@ struct still_job {
 	CFDictionaryRef metadata;
 };
 
+static dispatch_qos_class_t
+still_qos(const struct hakios_camera_frame *f)
+{
+	return f->format == HAKIOS_CAMERA_FORMAT_NV12 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
+}
+
 static void
 still_work(void *context)
 {
 	struct still_job *j = context;
 
-	deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_UTILITY);
+	deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, still_qos(&j->f));
 	say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&j->s->stills_given, 1, __ATOMIC_RELAXED));
 	free(j->raw);
 	if (j->metadata != NULL) {
@@ -1347,9 +1356,10 @@ still_queue(struct stream *s, struct output *out, const struct isp *isp, const s
 	static dispatch_once_t once;
 	size_t bytes = (size_t)direct_frame_bytes(f);
 	struct still_job *j = calloc(1, sizeof(*j));
+	const dispatch_qos_class_t qos = still_qos(f);       /* (a kernel's camera is of one kind for good) */
 
 	dispatch_once(&once, ^{
-		q = dispatch_queue_create("hakios-camera-still", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+		q = dispatch_queue_create("hakios-camera-still", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, qos, 0));
 	});
 	if (j == NULL || q == NULL || (j->raw = malloc(bytes)) == NULL) {
 		free(j);

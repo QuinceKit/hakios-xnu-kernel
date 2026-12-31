@@ -136,6 +136,10 @@ direct_scale(const struct direct_picture *f, double zoom, uint8_t *y, size_t y_s
 			for (uint32_t i = 0; i < width; i++) {
 				out[i] = luma[direct_clamp(sy[column[i]] + lighter[i / 2])];
 			}
+		} else if (!video_range) {
+			for (uint32_t i = 0; i < width; i++) {
+				out[i] = sy[column[i]];
+			}
 		} else {
 			for (uint32_t i = 0; i < width; i++) {
 				out[i] = luma[sy[column[i]]];
@@ -143,6 +147,10 @@ direct_scale(const struct direct_picture *f, double zoom, uint8_t *y, size_t y_s
 		}
 		if (r % 2 == 0) {
 			out = uv + r / 2 * uv_stride;
+			if (r >= first + 2 && direct_at(&rows, r - 2) / 2 == line / 2) {
+				memcpy(out, out - uv_stride, (width + 1) & ~1u);
+				continue;
+			}
 			for (uint32_t i = 0; to_709 && i < width; i += 2) {
 				int cb = sc[column[i] & ~1u] - 128, cr = sc[column[i] | 1u] - 128;
 
