@@ -48,7 +48,7 @@ arch/arm64/boot/build.sh             # arch/arm64/boot/loader.efi
 | `build.config.darwin27` | `darwin/userland/env.sh`（镜像脚本） | `IOS`（解开的 IPSW，`../ios27`）、`WALLPAPER=yellow`、`METAL` |
 | `build.config.arm64.llvm` | 设置 `BUILD_CONFIG=build.config.arm64.llvm` 时的 `kernel/env.sh`（`make kernel-check`） | 与 `build.config.arm64` 相同的内核，但 Mach-O 工具用 LLVM 的：`TOOLCHAIN=llvm`，`XNU_CLANG_DIR` 为带有 `ld64.lld` 的最新 `/usr/lib/llvm-N/bin` |
 | `build.config.loader` | `arch/arm64/boot/build.sh`（`make loader`） | `LOADER_CC=clang`、`LOADER_TARGET`、`LOADER_LINK=lld-link`、`LOADER_BASE=0xA1000000`、`LOADER_CFLAGS`（payload 保留在别处时：`-DPAYLOAD_BASE=`、`-DPAYLOAD_MAX_SIZE=`） |
-| `build.config.qemu` | `tools/qemu-kernel.sh`、`workbench/loader_boot_test.sh` | `QEMU`、`QEMU_CPU=cortex-a76`、`QEMU_MEMORY=6G`、`QEMU_ACCEL`、`QEMU_GIC=3`、`QEMU_FIRMWARE`（否则取 `QEMU_FIRMWARE_PLACES` 中的第一个） |
+| `build.config.qemu` | `tools/qemu-kernel.sh`、`workbench/loader_boot_test.sh` | `QEMU`、`QEMU_CPU=cortex-a76,cntfrq=25000000`、`QEMU_MEMORY=6G`、`QEMU_ACCEL`、`QEMU_GIC=3`、`QEMU_FIRMWARE`（否则取 `QEMU_FIRMWARE_PLACES` 中的第一个） |
 | `build.config.bench` | `./bench` | `BENCH_BOARD`、`BENCH_SECS=180`、`BENCH_FOLLOW=10` |
 | `build.config.release` | `scripts/release.sh` | `RELEASE_NAME=hakios-kernel`、`RELEASE_DIR=build/release`、`RELEASE_GZIP_LEVEL=9` |
 

@@ -8,7 +8,10 @@
 
 # the emulator, and the processor it plays: an ARMv8.2 core of the phones' generation, as the kernel is built for
 export QEMU=${QEMU:-qemu-system-aarch64}
-export QEMU_CPU=${QEMU_CPU:-cortex-a76}
+# with its timer's counter near the 24 MHz of every iPhone, which Apple's programs count on instead of asking: at QEMU's
+# own 62.5 MHz the audio server waited 2.6 times too long in each cycle, and sound had a gap three times a second. 25 MHz
+# and not 24, because QEMU makes the tick a whole number of nanoseconds: at 24 MHz the machine's clock is 1.6% fast.
+export QEMU_CPU=${QEMU_CPU:-cortex-a76,cntfrq=25000000}
 # On a Mac with Apple's processors QEMU can run the kernel on the processor itself (Hypervisor.framework) instead
 # of translating it: the costs the kernel has are then a real core's (qemu-init's bench), and a boot to the shell
 # takes a third of the time. QEMU_ACCEL=hvf QEMU_CPU=host asks for it; on Linux it is TCG, as below.
