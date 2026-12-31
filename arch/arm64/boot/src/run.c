@@ -1,6 +1,11 @@
 /* Part of the loader (included by loader.c, not compiled alone): the kernel loaded, given its device tree and boot arguments, and run. */
 /* The UART's node, by which /defaults names it as the console's ("serial-device"): any number no other node has */
 #define UART_PHANDLE    0x75617274u
+
+/* (ramfb.c) */
+static uint64_t host_window(uint64_t *size);
+static void ramfb_fit(uint32_t width, uint32_t height);
+
 /*
  * Random bytes: the firmware's generator where it has one, mixed in any case with the counter, read
  * anew for every eight bytes (its low bits differ from run to run by when the firmware got here).
@@ -203,6 +208,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	int torch_requested = 0;
 	/* "cam=5" there too: the phone's wide camera is Darwin's (bsd/dev/board/camera.c) */
 	int camera_requested = 0;
+	/* "camera_virtual=1": a back camera and a front one whose frames come from QEMU's host (bsd/dev/board/virtual_camera.c) */
+	int camera_virtual_requested = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
@@ -220,6 +227,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		    (c[9] == 0 || c[9] == ' ');
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
+		camera_virtual_requested |= starts_with(c, "camera_virtual=1") && (c == pi.cmdline || c[-1] == ' ') &&
+		    (c[16] == 0 || c[16] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
 		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
 		    (c[5] == 0 || c[5] == ' ')) {
@@ -288,6 +297,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	ba->memSizeActual = win_size - PANIC_LOG_RESERVE;
 	ba->topOfKernelData = top;
 	/* any display the firmware has set up: the phone's panel, or QEMU's ramfb */
+	struct identity_view id;
+	identity_choose(pi.identity, pi.identity_size, &id);
+	ramfb_fit(id.width, id.height); /* (QEMU's: nothing on a phone) */
 	uint32_t bar_y = 0;             /* the row of the boot screen's bar, under the boot logo; 0: no logo shown */
 	if (SCREEN.base != 0) {
 		/*
@@ -457,9 +469,6 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	unit_from_seed(unit_seed, &unit);
 	print("identity: serial number %s, ECID %x%s\n", unit.serial, unit.ecid,
 	    unit_given ? "" : " (a random one: another device at every boot; identity= keeps one, tools/identity.py)");
-	struct identity_view id;
-
-	identity_choose(pi.identity, pi.identity_size, &id);
 
 	dt_begin(&w, "device-tree");
 	/*
@@ -512,6 +521,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uint64_t epoch = firmware_epoch();
 	if (epoch != 0) {
 		dt_prop_u64(&w, "boot-epoch", epoch);
+	}
+	/* the memory QEMU shares with a program of its computer: address, size (HakiosHostGPU.cpp); not there on a phone */
+	uint64_t shared[2];
+	shared[0] = host_window(&shared[1]);
+	if (shared[0] != 0 && shared[1] != 0) {
+		dt_prop(&w, "host-memory", shared, sizeof(shared));
 	}
 	/*
 	 * More of what iBoot reports about the phone. MobileGestalt builds the device identifier
@@ -609,10 +624,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_end(&w);
 	/*
 	 * and of its camera what is here: with torch=N the flash (MobileGestalt's camera-flash; without
-	 * it Control Center has no flashlight); with cam=5 the node itself, for a camera there is (with it
+	 * it Control Center has no flashlight); with cam=5 or camera_virtual=1 the node itself, for a camera there is (with it
 	 * MobileGestalt's video-camera). The rest of the iPhone's camera is not here, nor said to be.
 	 */
-	if (torch_requested || camera_requested) {
+	if (torch_requested || camera_requested || camera_virtual_requested) {
 		dt_begin(&w, "camera");
 		if (torch_requested) {
 			dt_identity_one(&w, id.camera.props, id.camera.count, id.camera.data, "flash");
@@ -713,13 +728,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "#address-cells", 2);
 	dt_prop_u32(&w, "#size-cells", 2);
 	/*
-	 * With cam=5, where MobileGestalt looks for the cameras (IODeviceTree:/arm-io/isp, its still-camera and
+	 * With cam=5 or camera_virtual=1, where MobileGestalt looks for the cameras (IODeviceTree:/arm-io/isp, its still-camera and
 	 * rear-facing-camera, by which SpringBoard shows Camera.app): the iPhone's ISP node, of its
-	 * properties only the camera at the back. Neither a compatible nor a device_type: no driver matches it.
+	 * properties only the camera at the back, and with camera_virtual=1 the one at the front. Neither a compatible
+	 * nor a device_type: no driver matches it.
 	 */
-	if (camera_requested) {
+	if (camera_requested || camera_virtual_requested) {
 		dt_begin(&w, "isp");
 		dt_prop_u32(&w, "camera-rear", 1);
+		if (camera_virtual_requested) {
+			dt_prop_u32(&w, "camera-front", 1);
+		}
 		dt_end(&w);
 	}
 	dt_begin(&w, "gic");

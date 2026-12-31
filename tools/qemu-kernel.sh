@@ -30,10 +30,17 @@
 #                       tools/image.py personalize gives an image one
 #     --audio FILE      a virtio sound device, whose output QEMU writes into FILE (a WAV file); the kernel
 #                       plays /dev/hakios-audio through it
+#     --sound DRIVER[,mic]  the same device on this computer's sound: DRIVER is one of "-audiodev help" (pipewire, pa,
+#                       alsa, none ...); with ",mic" the machine can listen to the microphone too
+#     --wifi            the network card is Wi-Fi to Darwin, with one open network in reach, joined from the start
 #     --disk FILE       a disk image on a virtio disk, read only, which the kernel gets as the block device /dev/rvblk0
+#     --host-gpu FILE   memory shared with a program of this computer: FILE, which the kernel gives apps as the service
+#                       HakiosHostGPU; made if it is not there, QEMU_HOST_GPU_SIZE big (a power of two, default 512M)
 #     --cpus N          processors (default 1)
 #     --qemu ARGS       more for QEMU: devices, e.g. --qemu "-device virtio-keyboard-device" (the kernel's virtio
 #                       drivers take the MMIO transports: "-device virtio-*-device", not the PCI ones)
+#     --savable         what QEMU can save while it runs and resume later (QMP's migrate): the drive with the loader is
+#                       read only then
 #     --quiet           no -v
 #     --no-internet     the machine's network reaches nothing outside QEMU (--forward's ports still work)
 #     --forward H:G     the machine's TCP port G reachable as port H of this machine (QEMU's own network)
@@ -71,8 +78,8 @@ HAKIOS=$HERE
 export HAKIOS
 # shellcheck source=../build.config.qemu
 source "$HERE/${QEMU_BUILD_CONFIG:-build.config.qemu}"
-until_text='Waiting on <dict|panic\(' seconds=300 screen='' log=$PWD/qemu-kernel.log args='' defconfig='' ramdisk='' cpus=1 verbose=-v extra=() typed='' after=5 forward='' restrict='' then='' monitor='' qmp='' disk='' audio='' interactive='' display=none
-with_devices=1 image='' identity='' resident=''
+until_text='Waiting on <dict|panic\(' seconds=300 screen='' log=$PWD/qemu-kernel.log args='' defconfig='' ramdisk='' cpus=1 verbose=-v extra=() typed='' after=5 forward='' restrict='' then='' monitor='' qmp='' disk='' audio='' sound='' wifi='' interactive='' display=none
+with_devices=1 fat=fat:rw: fat_mode='' image='' identity='' resident='' host_gpu=''
 while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
 	case $1 in
 	--image) image=$(absolute "$2" 1) || exit 1; shift 2 ;;
@@ -88,9 +95,13 @@ while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
 	--resident) resident=$(absolute "$2" 1) || exit 1; shift 2 ;;
 	--identity) identity=$(absolute "$2" 1) || exit 1; shift 2 ;;
 	--disk) disk=$(absolute "$2" 1) || exit 1; shift 2 ;;
+	--host-gpu) host_gpu=$(absolute "$2" 0) || exit 1; shift 2 ;;
 	--audio) audio=$(absolute "$2" 0); shift 2 ;;
+	--sound) sound=$2; shift 2 ;;
+	--wifi) wifi=1; shift ;;
 	--cpus) cpus=$2; shift 2 ;;
 	--qemu) read -ra extra <<< "$2"; shift 2 ;;
+	--savable) fat=fat: fat_mode=,readonly=on; shift ;;
 	--quiet) verbose=''; shift ;;
 	--no-devices) with_devices=''; shift ;;
 	--no-internet) restrict=,restrict=on; shift ;;
@@ -99,7 +110,9 @@ while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
 	--monitor) monitor=$(absolute "$2" 0); shift 2 ;;
 	--qmp) qmp=$(absolute "$2" 0); shift 2 ;;
 	--interactive) interactive=1; shift ;;
-	--window) display=gtk; shift ;;
+	# (SDL scales the picture on the GPU. GTK does it on the processor, in the thread the machine's processors wait for:
+	# they were left with a sixth of their time)
+	--window) display=sdl,show-cursor=on; shift ;;
 	*) die "unknown option $1 (the head of this file lists them)" ;;
 	esac
 done
@@ -110,6 +123,13 @@ done
 devices=()
 [ -z "$with_devices" ] || devices=(-global virtio-mmio.force-legacy=false -netdev "user,id=net0$restrict$forward" -device 'virtio-net-device,netdev=net0'
 	-device virtio-keyboard-device -device virtio-tablet-device)
+if [ -n "$sound" ]; then
+	[ -z "$audio" ] || die "--sound and --audio are two uses of the same device: give one"
+	[ ${#devices[@]} -gt 0 ] || devices=(-global virtio-mmio.force-legacy=false)
+	streams=1
+	[ "$sound" = "${sound%,mic}" ] || streams=2
+	devices+=(-audiodev "${sound%,mic},id=sound0" -device "virtio-sound-device,audiodev=sound0,streams=$streams")
+fi
 if [ -n "$audio" ]; then
 	[ ${#devices[@]} -gt 0 ] || devices=(-global virtio-mmio.force-legacy=false)
 	devices+=(-audiodev "wav,id=sound0,path=$audio" -device 'virtio-sound-device,audiodev=sound0')
@@ -117,6 +137,14 @@ fi
 if [ -n "$disk" ]; then
 	[ ${#devices[@]} -gt 0 ] || devices=(-global virtio-mmio.force-legacy=false)
 	devices+=(-drive "file=$disk,format=raw,if=none,id=disk0,readonly=on" -device 'virtio-blk-device,drive=disk0')
+fi
+if [ -n "$host_gpu" ]; then
+	host_gpu_size=${QEMU_HOST_GPU_SIZE:-512M}
+	[ -e "$host_gpu" ] || truncate -s "$host_gpu_size" "$host_gpu" || die "cannot make $host_gpu"
+	# (the kernel and the host's program both count from its end)
+	host_gpu_size=$(($(wc -c < "$host_gpu"))) || die "cannot read $host_gpu"
+	devices+=(-object "memory-backend-file,id=hostgpu,share=on,mem-path=$host_gpu,size=$host_gpu_size"
+		-device 'ivshmem-plain,memdev=hostgpu,master=on')      # (master: its contents are part of a saved device)
 fi
 [ -z "$qmp" ] || devices+=(-qmp "unix:$qmp,server,nowait")
 [ -n "$image" ] || { kernel=$(absolute "$1" 1) || exit 1; }
@@ -127,7 +155,11 @@ for code in $QEMU_FIRMWARE $QEMU_FIRMWARE_PLACES; do
 	[ -f "$code" ] && firmware=$code && break
 done
 [ -n "$firmware" ] || die "no aarch64 UEFI firmware (apt: qemu-efi-aarch64)"
-[ -n "$image" ] || [ -f "$HERE/arch/arm64/boot/loader.efi" ] || "$HERE/arch/arm64/boot/build.sh" > /dev/null || die "the loader does not build"
+# (one older than its sources is built again: the kernel reads what the loader writes for it, and the two change together)
+if [ -z "$image" ] && { [ ! -f "$HERE/arch/arm64/boot/loader.efi" ] ||
+    [ -n "$(find "$HERE/arch/arm64/boot" -name '*.[chS]' -newer "$HERE/arch/arm64/boot/loader.efi" -print -quit)" ]; }; then
+	"$HERE/arch/arm64/boot/build.sh" > /dev/null || die "the loader does not build"
+fi
 loader=$HERE/arch/arm64/boot/loader.efi
 
 W=$(mktemp -d)
@@ -151,18 +183,19 @@ else
 		identity=$W/identity.bin
 	fi
 	# the console on the screen too only for a picture of it: in QEMU each line scrolls the whole framebuffer
-	cmdline="$verbose cpus=$cpus${screen:+ console_screen=1}${with_devices:+ virtio_net=1 virtio_input=1}${disk:+ virtio_blk=1}${audio:+ virtio_sound=1}${defconfig:+ $defconfig} $args"
+	cmdline="$verbose cpus=$cpus${screen:+ console_screen=1}${with_devices:+ virtio_net=1 virtio_input=1}${disk:+ virtio_blk=1}${wifi:+ virtio_wifi=1}${audio:+ virtio_sound=1}${sound:+ virtio_sound=1}${defconfig:+ $defconfig} $args"
 	python3 "$HERE/arch/arm64/boot/mkpayload.py" -o "$W/payload.bin" kernel="$kernel" ${ramdisk:+ramdisk="$ramdisk"} \
 		${resident:+resident="$resident"} ${identity:+identity="$identity"} "--cmdline=${cmdline# }" > /dev/null || die "no payload"
 fi
 cp "${firmware%CODE.fd}VARS.fd" "$W/vars.fd" 2> /dev/null || truncate -s 64M "$W/vars.fd"
 [ -n "$monitor" ] || monitor=$W/monitor
 : > "$log"
+# (ramfb after the memory shared with the host, which the picture may be in: a saved device is restored in this order)
 machine=("$QEMU" -M "virt,gic-version=$QEMU_GIC" -cpu "$QEMU_CPU" -smp "$cpus" -m "$QEMU_MEMORY" -accel "$QEMU_ACCEL"
 	-drive "if=pflash,format=raw,readonly=on,file=$firmware" -drive "if=pflash,format=raw,file=$W/vars.fd"
-	-drive "file=fat:rw:$W/esp,format=raw,if=virtio" -device virtio-rng-pci -device ramfb
+	-drive "file=$fat$W/esp,format=raw,if=virtio$fat_mode" -device virtio-rng-pci
 	-device "loader,file=$W/payload.bin,addr=$QEMU_PAYLOAD_BASE,force-raw=on" -display "$display"
-	-serial chardev:console -monitor "unix:$monitor,server,nowait" -no-reboot "${devices[@]}" ${extra[@]+"${extra[@]}"})  # (extra may be empty: bash 3.2, macOS's, calls that unbound)
+	-serial chardev:console -monitor "unix:$monitor,server,nowait" -no-reboot "${devices[@]}" -device ramfb ${extra[@]+"${extra[@]}"})  # (extra may be empty: bash 3.2, macOS's, calls that unbound)
 if [ -n "$interactive" ]; then
 	# (in the foreground: a command a script puts in the background reads nothing of the terminal)
 	echo "qemu-kernel: the console is this terminal (Ctrl-C ends it); the serial log: $log" >&2

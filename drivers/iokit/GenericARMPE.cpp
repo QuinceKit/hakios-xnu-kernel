@@ -409,6 +409,7 @@ GenericARMPE::start(IOService * provider)
 	MiniFairPlayStart();
 	MiniIOHIDResourceStart();
 	MiniIOReportStart();
+	HakiosHostGPUStart();
 	registerWakeSettings();
 	return true;
 }

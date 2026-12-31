@@ -22,7 +22,7 @@
  * alone and says so. Where there is no /dev/hakios-torch nothing is changed. Messages the capture stack
  * sends our device or stream that they do not have are answered with 0 and named once in the log.
  *
- * The camera (only where the kernel has one: cam=5, /dev/hakios-camera): the capture stack's device vendor
+ * The camera (only where the kernel has one: cam=5, or camera_virtual=1 in QEMU, /dev/hakios-camera): the capture stack's device vendor
  * is made with the create function of our capture device (components/camera/src/camera_device.c, its formats N104's
  * with HAKIOS_IOS27) in place of the one iOS looks for among the iPhones' ISP drivers in IOKit
  * (FigCaptureGetCaptureDeviceCreateFunction, which finds none here and fails after 8 s): the factory
@@ -413,6 +413,45 @@ fusion_scheme(id self, SEL selector)
 }
 
 /*
+ * The same on iOS 26, which has no FigCaptureSourceAttributes: a capture source is made with the plist's attributes, a
+ * dictionary, and the scheme is read from it.
+ */
+typedef id (*backing_init_fn)(id, SEL, uint32_t, id, id, id, id, id, id);
+static backing_init_fn original_backing_init;
+
+static id
+source_backing_init(id self, SEL selector, uint32_t media, id attributes, id properties, id formats, id missing, id synchronized,
+    id unsynchronized)
+{
+	CFStringRef key = CFSTR("StillImageNoiseReductionAndFusionScheme");
+	CFMutableDictionaryRef copy = NULL;
+	CFTypeRef value;
+	int scheme = 0, most = 2;
+	id made;
+
+	if (attributes != NULL && CFGetTypeID((CFTypeRef)attributes) == CFDictionaryGetTypeID() &&
+	    (value = CFDictionaryGetValue((CFDictionaryRef)attributes, key)) != NULL && CFGetTypeID(value) == CFNumberGetTypeID() &&
+	    CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &scheme) && scheme > most) {
+		CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &most);
+
+		copy = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)attributes);
+		if (copy != NULL && number != NULL) {
+			CFDictionarySetValue(copy, key, number);
+			say("hakios: cameracaptured: a photograph's noise reduction and fusion scheme %d taken as 2\n", scheme);
+		}
+		if (number != NULL) {
+			CFRelease(number);
+		}
+	}
+	made = original_backing_init(self, selector, media, copy != NULL ? (id)copy : attributes, properties, formats, missing,
+	    synchronized, unsynchronized);
+	if (copy != NULL) {
+		CFRelease(copy);
+	}
+	return made;
+}
+
+/*
  * N104's formats give their photographs as packed 10-bit buffers ('pf20', "UsesPacked10BitFirmwareStillImage
  * OutputPixelFormat"), which the camera's ISP here does not write (camera_device.c: 420f, 420v, BGRA): the
  * photograph's buffer stayed empty ("StillImage: 4224x2376 pf20 buffers are not for this ISP"). 8-bit stills.
@@ -545,8 +584,13 @@ camera_init(void)
 	if (replace("FigCaptureStillImageSettings", "qualityPrioritization", "i@:", (IMP)quality_prioritization, &was)) {
 		original_quality = (int_getter)was;
 	}
-	if (replace("FigCaptureSourceAttributes", "stillImageNoiseReductionAndFusionScheme", "i@:", (IMP)fusion_scheme, &was)) {
-		original_scheme = (int_getter)was;
+	if (objc_getClass("FigCaptureSourceAttributes") != NULL) {
+		if (replace("FigCaptureSourceAttributes", "stillImageNoiseReductionAndFusionScheme", "i@:", (IMP)fusion_scheme, &was)) {
+			original_scheme = (int_getter)was;
+		}
+	} else if (replace("FigCaptureSourceBacking", "initWithMediaType:attributes:cachedProperties:formats:missingFormatNames:"
+	    "synchronizedStreamUniqueIDs:unsynchronizedStreamUniqueIDs:", "@@:I@@@@@@", (IMP)source_backing_init, &was)) {
+		original_backing_init = (backing_init_fn)was;
 	}
 	replace("FigCaptureSourceVideoFormat", "usesPacked10BitFirmwareStillImageOutputPixelFormat", "B@:",
 	    (IMP)no_packed_stills, NULL);
@@ -641,7 +685,8 @@ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 {
 	static bool done;
 
-	if (done || objc_getClass("FigFlashlightLocal") == NULL || objc_getClass("BWFigCaptureDeviceVendor") == NULL) {
+	/* (iOS 26 has no FigFlashlightLocal: flashlight_init() says so, and the camera needs only the vendor) */
+	if (done || objc_getClass("BWFigCaptureDeviceVendor") == NULL) {
 		return;
 	}
 	done = true;
@@ -659,7 +704,7 @@ capture_init(void)
 	torch = open("/dev/hakios-torch", O_WRONLY);
 	camera = access("/dev/hakios-camera", F_OK) == 0;
 	if (torch < 0 && !camera) {
-		return;                 /* neither a flashlight (torch=3) nor a camera (cam=5) in the kernel: Apple's code */
+		return;                 /* neither a flashlight (torch=3) nor a camera (cam=5, camera_virtual=1): Apple's code */
 	}
 	_dyld_register_func_for_add_image(image_added);
 }

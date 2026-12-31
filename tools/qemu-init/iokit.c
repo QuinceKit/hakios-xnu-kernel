@@ -25,6 +25,7 @@
 #define MIG_io_registry_get_root_entry          2827
 #define MIG_io_registry_entry_get_name_in_plane 2843
 #define MIG_io_service_open_extended            2862
+#define MIG_io_connect_map_memory_into_task     2863
 #define MIG_io_connect_method                   2865
 #define MIG_io_service_get_matching_service_bin 2880    /* (the plain one, 2873, is no longer served) */
 
@@ -526,5 +527,99 @@ command_draw(int argc, char **argv)
 	at = append_number(line, append(line, at, sizeof(line), " on the screen: surface "), sizeof(line), sid);
 	at = append_number(line, append(line, at, sizeof(line), ", swap "), sizeof(line), id);
 	append(line, at, sizeof(line), "\n");
+	say(line);
+}
+
+/* ---- hostgpu: the memory shared with the host (drivers/iokit/HakiosHostGPU.cpp; qemu-kernel.sh --host-gpu) ---- */
+
+#define MAP_ANYWHERE            1       /* kIOMapAnywhere */
+
+struct map_request {                    /* io_connect_map_memory_into_task: this task */
+	struct header head;
+	uint32_t descriptors;
+	uint32_t task, pad1, task_disposition_and_type;
+	uint64_t ndr;
+	uint32_t memory_type;
+	uint64_t address, size;
+	uint32_t flags;
+} __attribute__((packed, aligned(4)));
+
+struct map_reply {
+	struct header head;
+	uint64_t ndr;
+	int32_t result;
+	uint64_t address, size;
+} __attribute__((packed, aligned(4)));
+
+/* sixteen bytes of VALUE stored at once at TO, however it is aligned (a device's memory would not take it), and read back */
+static int
+store_vector(uint8_t *to, uint8_t value)
+{
+	uint8_t back[16];
+
+	__asm__ volatile ("dup v0.16b, %w1\n\tstr q0, [%0]\n\tldr q1, [%0]\n\tstr q1, [%2]" :: "r"(to), "r"((uint32_t)value), "r"(back)
+	    : "v0", "v1", "memory");
+	for (int i = 0; i < 16; i++) {
+		if (back[i] != value) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+void
+command_hostgpu(int argc, char **argv)
+{
+	union message message;
+	uint64_t size = 0;
+	uint8_t *window[2];
+	long code;
+	(void)argc;
+	(void)argv;
+
+	uint32_t host = (uint32_t)trap8(TRAP_host_self, 0, 0, 0, 0, 0, 0, 0, 0);
+	uint32_t main_port = call_for_port(host, MIG_host_get_io_main, &message, sizeof(struct header), &code);
+	uint32_t service = main_port ? service_of_class(main_port, "HakiosHostGPU") : 0;
+	if (service == 0) {
+		say("hostgpu: no service HakiosHostGPU\n");
+		return;
+	}
+	/* (two clients at once: what one writes the other reads) */
+	for (int i = 0; i < 2; i++) {
+		uint32_t connection = open_service(service);
+		struct map_request *r = (struct map_request *)&message;
+		struct map_reply *reply = (struct map_reply *)&message;
+
+		if (connection == 0 || connect_method(connection, 0, NULL, 0, NULL, 0, &size, 1, NULL, 0) != 0) {
+			say("hostgpu: the service does not open, or will not say its size\n");
+			return;
+		}
+		r->descriptors = 1;
+		r->task = (uint32_t)trap8(TRAP_task_self, 0, 0, 0, 0, 0, 0, 0, 0);
+		r->pad1 = 0;
+		r->task_disposition_and_type = (uint32_t)MACH_MSG_TYPE_COPY_SEND << 16 | (uint32_t)MACH_MSG_PORT_DESCRIPTOR << 24;
+		r->ndr = 0x0000000001000000ull;
+		r->memory_type = 0;
+		r->address = r->size = 0;
+		r->flags = MAP_ANYWHERE;
+		if (call_with(connection, MIG_io_connect_map_memory_into_task, &message, sizeof(*r), 1) != 0 ||
+		    reply->result != 0 || reply->size != size) {
+			say("hostgpu: the window is not mapped\n");
+			return;
+		}
+		window[i] = (uint8_t *)reply->address;
+	}
+	/* at the start, across the first two pages, and at the very end; the host finds them in its file */
+	uint64_t places[3] = { 1, 0x4000 - 7, size - 17 };
+	for (uint32_t i = 0; i < 3; i++) {
+		if (!store_vector(window[0] + places[i], (uint8_t)(0xa1 + i)) || window[1][places[i]] != 0xa1 + i ||
+		    window[1][places[i] + 15] != 0xa1 + i) {
+			say("hostgpu: what was written is not what is read\n");
+			return;
+		}
+	}
+	char line[120];
+	size_t at = append_number(line, append(line, 0, sizeof(line), "hostgpu: "), sizeof(line), size);
+	append(line, at, sizeof(line), " bytes shared with the host, unaligned vectors written: OK\n");
 	say(line);
 }

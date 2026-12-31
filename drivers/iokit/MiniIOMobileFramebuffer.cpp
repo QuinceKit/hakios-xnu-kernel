@@ -41,6 +41,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include <IOKit/IOKernelReporters.h>
 
 #include "MiniIOSurface.h"
+#include "MiniDrivers.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
@@ -505,6 +506,8 @@ public:
 	MiniIOSurface * fDefaultSurface;
 	uint32_t        fSwapID;
 	uint32_t        fSwapsShown;
+	unsigned        fHostLately;            /* hostShows() */
+	bool            fHostSaid;
 	uint32_t        fLayersShown;           /* which layers the last swap had a surface in */
 	bool            fGraphics;              /* the text console has been told to stop */
 	/*
@@ -655,7 +658,9 @@ public:
 	void pipeWrite(uint32_t offset, uint32_t value, const char * name);
 	void pipeScaled(MiniIOSurface * s);
 	void pipeUnscaled(void);
+	MiniIOSurface * wholeOf(const uint8_t * swap, MiniIOSurface ** surfaces);
 	MiniIOSurface * scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address);
+	bool hostShows(const uint8_t * swap, MiniIOSurface ** surfaces);
 public:
 	void flipQuiesce(void);
 	virtual IOReturn configureReport(IOReportChannelList * channels, IOReportConfigureAction action, void * result,
@@ -1434,10 +1439,79 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 MiniIOSurface *
 IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address)
 {
+	MiniIOSurface * s = fScanoutOK ? wholeOf(swap, surfaces) : NULL;
+
+	if (s == NULL) {
+		return NULL;
+	}
+	*address = MiniIOSurfaceScanoutAddress(s);
+	return *address != 0 && (*address & 63) == 0 ? s : NULL;
+}
+
+/*
+ * In QEMU with a window to the host's GPU (HakiosHostScreen()): whether the host has the newest picture of this swap's one
+ * surface, which the window server drew there. Then the host is told to show it, and nothing is copied; the surface's own
+ * memory is out of date. Any other swap is drawn here, and the host told to show what is drawn. The words are described in
+ * remote/screen.h of the Metal driver's repository.
+ */
+#define HOST_SURFACE            6
+#define HOST_SERIAL             7
+#define HOST_LATELY             8
+#define HOST_LATELY_COUNT       4
+#define HOST_HELD               16              /* surface, serial, ... */
+#define HOST_HELD_COUNT         8
+
+bool
+IOMobileFramebuffer::hostShows(const uint8_t * swap, MiniIOSurface ** surfaces)
+{
+	volatile uint32_t * words = HakiosHostScreen();
+	MiniIOSurface * s;
+	bool listed = false;
+
+	if (words == NULL) {
+		return false;
+	}
+	s = wholeOf(swap, surfaces);
+	if (s == NULL || s->info.width != fWidth || s->info.height != fHeight || words[1] != fWidth || words[2] != fHeight) {
+		/* (its surfaces' memory is needed from now on) */
+		for (unsigned i = 0; i < HOST_LATELY_COUNT; i++) {
+			words[HOST_LATELY + i] = 0;
+		}
+		__asm__ volatile ("dmb ish");
+		words[HOST_SURFACE] = 0;
+		return false;
+	}
+	for (unsigned i = 0; i < HOST_LATELY_COUNT; i++) {
+		listed = listed || words[HOST_LATELY + i] == s->sid;
+	}
+	if (!listed) {
+		words[HOST_LATELY + fHostLately++ % HOST_LATELY_COUNT] = s->sid;
+	}
+	for (unsigned i = 0; i < HOST_HELD_COUNT; i++) {
+		if (words[HOST_HELD + 2 * i] == s->sid) {
+			uint32_t serial = words[HOST_HELD + 2 * i + 1];
+
+			words[HOST_SERIAL] = serial;
+			__asm__ volatile ("dmb ish");
+			words[HOST_SURFACE] = s->sid;
+			if (!fHostSaid) {
+				fHostSaid = true;
+				IOLog("MiniIOMobileFramebuffer: the host shows the window server's pictures itself\n");
+			}
+			return true;
+		}
+	}
+	words[HOST_SURFACE] = 0;
+	return false;
+}
+
+MiniIOSurface *
+IOMobileFramebuffer::wholeOf(const uint8_t * swap, MiniIOSurface ** surfaces)
+{
 	MiniIOSurface * s = surfaces[0];
 	int32_t src[4], dst[4];
 
-	if (!fScanoutOK || fRecBase != NULL || fDiff || s == NULL || swapWord(swap, SWAP_SURFACE(0)) == 0) {
+	if (fRecBase != NULL || fDiff || s == NULL || swapWord(swap, SWAP_SURFACE(0)) == 0) {
 		return NULL;
 	}
 	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
@@ -1454,8 +1528,7 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 	    !((dst[2] <= 0 || dst[3] <= 0) || (dst[0] == 0 && dst[1] == 0 && dst[2] == (int32_t) fWidth && dst[3] == (int32_t) fHeight))) {
 		return NULL;
 	}
-	*address = MiniIOSurfaceScanoutAddress(s);
-	return *address != 0 && (*address & 63) == 0 ? s : NULL;
+	return s;
 }
 
 /* Before the kernel gives the phone back to the loader: the frame on the panel put into the firmware's buffer, which is
@@ -2548,7 +2621,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	/* more than one layer of pixels: the frame is put together in RAM first (fComposeBuffer) */
 	fComposing = false;
-	if (scanned != NULL) {
+	const bool byHost = scanned == NULL && fFlipCount == 0 && fGraphics && hostShows(swap, surfaces);
+	if (scanned != NULL || byHost) {
 		layers = 1;
 	} else {
 	if (fBackBuffer == NULL) {
@@ -2701,7 +2775,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	}       /* (scanned == NULL) */
 	composed = mach_absolute_time();
-	if (scanned == NULL) {
+	if (scanned == NULL && !byHost) {
 		copyBackBuffer();
 	}
 	if (fComposing) {

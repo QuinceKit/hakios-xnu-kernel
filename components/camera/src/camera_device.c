@@ -27,6 +27,10 @@
  * (the time machine's TimeMachineSuspendNow/ResumeNow are taken and ignored). Focus, where there is
  * a lens motor (the wide camera's): by contrast, continuous, and on the window a tap gives (af_frame()).
  *
+ * The virtual camera's frames (camera_virtual=1, in QEMU) are pictures already, NV12: scaled to the outputs
+ * (camera_direct.h), with no ISP, exposure or focus. They are read only while the graph runs the stream,
+ * since the host opens its webcam for whoever reads them.
+ *
  * Everything asked of the device and the streams that is not answered here is said in mediaserverd's
  * log ("hakios: camera: ..."), once per property.
  */
@@ -46,8 +50,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+#include "camera_direct.h"
 #include "camera_isp.h"
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -336,8 +342,9 @@ struct fmt {
 	int             width, height, fps;
 	bool            sifr;
 	int             fes_width, fes_height, crop_width, crop_height;
+	bool            virtual_only;   /* offered with the virtual camera alone: the phones' list stays as it was proven */
 };
-#define FORMATS 3
+#define FORMATS 4
 
 /* ---- the formats ----------------------------------------------------------------------------------- */
 
@@ -486,13 +493,17 @@ static const struct camera {
 	 * Darwin 26/27: the identity is an iPhone 11 (iPhone12,1), so the formats are N104's, from
 	 * CMCapture.framework/N104/AVCaptureSession.plist: "Photo", "Video-FullSensor-FES-30" (1080p and 720p at
 	 * 30 and the High preset), "Video-60" (back) or "Video-30" (front: UHD). None of D22's would match.
+	 * With the virtual camera also "Video-4by3-Low-Resolution", which the 640x480, 352x288, Medium and Low
+	 * presets are made of.
 	 */
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
 	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
-	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, 2.0 },  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
+	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 },
+	    { 4224, 3176, 120, false, 1440, 1080, 4032, 3024, true } }, 0x0503, 2.0 },  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
 	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
 	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
-	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514, 1.0 },
+	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 },
+	    { 4032, 3024, 60, false, 1136, 852, 4032, 3024, true } }, 0x0514, 1.0 },
 #else
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
 	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
@@ -949,6 +960,21 @@ struct render_job {
 
 static uint64_t render_wall, render_busy, render_cpu_ns;   /* (the moving picture's jobs since the last "timing:" line) */
 
+/* the virtual camera's: camera_virtual=1 among the kernel's boot-args */
+static bool
+camera_is_virtual(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const char *at;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return false;
+	}
+	at = strstr(args, "camera_virtual=1");
+	return at != NULL && (at == args || at[-1] == ' ') && (at[16] == '\0' || at[16] == ' ');
+}
+
 static void
 render_piece(void *context, size_t i)
 {
@@ -958,7 +984,14 @@ render_piece(void *context, size_t i)
 
 	first &= ~1u;
 	end = i + 1 == j->pieces ? j->height : end & ~1u;
-	if (j->format == PF_BGRA) {
+	if (j->f->format == HAKIOS_CAMERA_FORMAT_NV12) {
+		bool bgra = j->format == PF_BGRA;
+
+		direct_render(j->f, j->raw, j->isp->zoom, bgra ? CVPixelBufferGetBaseAddress(j->pb) : CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
+		    bgra ? CVPixelBufferGetBytesPerRow(j->pb) : CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
+		    bgra ? NULL : CVPixelBufferGetBaseAddressOfPlane(j->pb, 1), bgra ? 0 : CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1),
+		    j->width, j->height, first, end, j->format == PF_420V);
+	} else if (j->format == PF_BGRA) {
 		isp_render_bgra(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddress(j->pb), CVPixelBufferGetBytesPerRow(j->pb), j->width,
 		    j->height, first, end);
 	} else if (j->still) {
@@ -1286,7 +1319,7 @@ still_queue(struct stream *s, struct output *out, const struct isp *isp, const s
 {
 	static dispatch_queue_t q;
 	static dispatch_once_t once;
-	size_t bytes = (size_t)f->stride * f->height;
+	size_t bytes = (size_t)direct_frame_bytes(f);
 	struct still_job *j = calloc(1, sizeof(*j));
 
 	dispatch_once(&once, ^{
@@ -1609,7 +1642,7 @@ worker(void *context)
 	uint8_t *buffer = NULL;
 	size_t bytes = 0;
 	uint32_t tuned_for = ~0u;
-	bool switched = false;
+	bool switched = false, direct = false;
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
@@ -1668,18 +1701,24 @@ worker(void *context)
 			 * but RAW10, too small, or lines too short for their pixels -- any stride of at least the width was taken
 			 * here, where RAW10 takes five bytes for four pixels)
 			 */
-			if (head.header_bytes < sizeof(head) || head.header_bytes > 4096 || !isp_frame_readable(&head) ||
-			    (uint64_t)head.stride * head.height > (64u << 20)) {
+			direct = direct_readable(&head);
+			if (head.header_bytes < sizeof(head) || head.header_bytes > 4096 || !(direct || isp_frame_readable(&head)) ||
+			    direct_frame_bytes(&head) > (64u << 20)) {
 				failures++;
 				continue;
 			}
-			bytes = head.header_bytes + (size_t)head.stride * head.height;
+			bytes = head.header_bytes + (size_t)direct_frame_bytes(&head);
 			buffer = malloc(bytes);
 			if (buffer == NULL) {
 				say("no memory for a frame of %zu bytes", bytes);
 				break;
 			}
 			say("frames of %ux%u from the kernel (the %s)", head.width, head.height, s->camera->name);
+			continue;
+		}
+		if (direct && !s->graph_running) {
+			/* (there is no exposure to settle, and a frame read switches the host's webcam on) */
+			usleep(20000);
 			continue;
 		}
 		uint64_t r0 = mach_absolute_time();
@@ -1717,6 +1756,16 @@ worker(void *context)
 		if (window_start == 0) window_start = r0;
 		t_wait += r0 - mark;
 		t_read += r1 - r0;
+		isp.zoom = s->zoom;
+		isp.turned = f->upside_down;
+		if (direct) {
+			/* (a picture already; the metadata's light is a lit room's, by which nobody asks for a flash) */
+			memset(&st, 0, sizeof(st));
+			st.mean[1] = 20;
+			lux = 197;
+			cct = 5000;
+			goto pictures;
+		}
 		isp_measure(&isp, f, raw, &st);
 		isp_awb(&isp, &st);
 		if (f->sensor != tuned_for) {
@@ -1730,8 +1779,6 @@ worker(void *context)
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
-		isp.zoom = s->zoom;
-		isp.turned = f->upside_down;
 		if (isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
@@ -1746,6 +1793,7 @@ worker(void *context)
 		t_stats += a0 - r1;
 		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
 		t_af += mach_absolute_time() - a0;
+pictures:
 		s->frames++;
 
 		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, s);
@@ -2118,7 +2166,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	CFDictionaryRef f[FORMATS];
 	int n = 0;
 
-	for (; n < FORMATS && camera->formats[n].width != 0; n++) {
+	for (; n < FORMATS && camera->formats[n].width != 0 && (!camera->formats[n].virtual_only || camera_is_virtual()); n++) {
 		f[n] = format(&camera->formats[n], false, camera->fov);
 	}
 	s->formats = CFArrayCreate(NULL, (const void **)f, n, &kCFTypeArrayCallBacks);

@@ -20,6 +20,7 @@
 #include <sys/board/input.h>
 #include <sys/board/sparse.h>
 #include <sys/board/virtio_blk.h>
+#include <sys/board/virtual_camera.h>
 
 #include "board.h"
 #include "kconfig.h"                    /* (the configuration: CONFIG_NAME 1 or 0, tools/gen_headers.py) */
@@ -147,6 +148,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */
+	}
+	if (CONFIG_VIRTUAL_CAMERA) {
+		hakios_virtual_camera_init();  /* boot-arg camera_virtual=1: a camera whose frames come from the host (QEMU) */
 	}
 	if (CONFIG_BT_WCN_UART) {
 		hakios_bt_uart_init();  /* boot-arg bt=1: Bluetooth UART identification, after RPMh/SPMI users */

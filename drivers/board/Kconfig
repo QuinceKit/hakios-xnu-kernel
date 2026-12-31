@@ -320,6 +320,13 @@ config VIRTIO_SOUND
 	help
 	  A virtio sound device as the sink of what Darwin plays (board/virtio_sound.c, virtio_sound=1).
 
+config VIRTUAL_CAMERA
+	bool "A camera whose frames come from the host"
+	default y
+	help
+	  /dev/hakios-camera with the frames a program of the host writes into the memory shared with it
+	  (board/virtual_camera.c, camera_virtual=1).
+
 config VIRTIO_BLK
 	bool "A disk image of the host"
 	default y

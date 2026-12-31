@@ -393,6 +393,7 @@ static const struct {
 	{ "ioreg", "[DEPTH] IOKit's registry, asked in MIG messages", command_ioreg },
 	{ "ioprop", "PATH KEY a property of a registry entry", command_ioprop },
 	{ "draw", "a picture on the screen, through IOSurface and the framebuffer", command_draw },
+	{ "hostgpu", "the memory shared with the host (--host-gpu) mapped twice, written and read", command_hostgpu },
 	{ NULL, "devices", NULL },
 	{ "input", "[COUNT] what the touch screen and the buttons say", command_input },
 	{ "tone", "HZ [SECONDS] a sine wave on the sound device", command_tone },

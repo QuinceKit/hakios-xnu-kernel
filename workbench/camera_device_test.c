@@ -652,6 +652,8 @@ static struct {
 	uint64_t        sequence;
 	uint64_t        fault_after;    /* frames given before the camera has a fault (0: never) */
 	bool            broken;         /* EIO, for the rest of the run, as the kernel's give_up() */
+	bool            direct;         /* the virtual camera (camera_virtual=1): NV12, a read of the header alone not counted */
+	unsigned        header_reads;
 } kernel = { .lock = PTHREAD_MUTEX_INITIALIZER };
 static const char *tuning_path;         /* what /hakios/fw/camera-<chip>.isp is here (NULL: none) */
 
@@ -693,7 +695,15 @@ test_read(int fd, void *buffer, size_t bytes)
 	}
 	usleep(500);                    /* (a frame's time, short) */
 	pthread_mutex_lock(&kernel.lock);
-	kernel.reads++;
+	if (kernel.direct) {
+		f.format = HAKIOS_CAMERA_FORMAT_NV12;
+		f.stride = WIDTH;
+	}
+	if (kernel.direct && bytes == sizeof(f)) {
+		kernel.header_reads++;
+	} else {
+		kernel.reads++;
+	}
 	if (!kernel.broken && kernel.fault_after != 0 && kernel.sequence >= kernel.fault_after) {
 		kernel.broken = true;
 	}
@@ -709,7 +719,21 @@ test_read(int fd, void *buffer, size_t bytes)
 	pthread_mutex_unlock(&kernel.lock);
 	n = bytes < sizeof(f) ? bytes : sizeof(f);
 	memcpy(buffer, &f, n);
-	if (bytes > sizeof(f)) {
+	if (kernel.direct && bytes > sizeof(f)) {
+		/* (the left half dark, the right half light; one colour) */
+		uint8_t *y = (uint8_t *)buffer + sizeof(f);
+		size_t whole = WIDTH * HEIGHT * 3 / 2;
+
+		if (bytes - sizeof(f) >= whole) {
+			for (int i = 0; i < WIDTH * HEIGHT; i++) {
+				y[i] = i % WIDTH < WIDTH / 2 ? 40 : 200;
+			}
+			for (int i = 0; i < WIDTH * HEIGHT / 2; i++) {
+				y[WIDTH * HEIGHT + i] = i % 2 ? 160 : 90;
+			}
+			n += whole;
+		}
+	} else if (bytes > sizeof(f)) {
 		size_t data = bytes - sizeof(f) < (size_t)STRIDE * HEIGHT ? bytes - sizeof(f) : (size_t)STRIDE * HEIGHT;
 
 		memset((uint8_t *)buffer + sizeof(f), 0x50, data);
@@ -749,6 +773,19 @@ test_close(int fd)
 
 static void *test_dlsym(void *handle, const char *name);
 
+/* (the kernel's boot-args, by which the file knows the virtual camera) */
+static int
+test_sysctlbyname(const char *name, void *value, size_t *size, void *new_value, size_t new_size)
+{
+	(void)new_value;
+	(void)new_size;
+	if (strcmp(name, "kern.bootargs") != 0) {
+		return -1;
+	}
+	snprintf(value, *size, "%s", kernel.direct ? "-v camera_virtual=1 fb_yuv=1" : "-v cam=5 notcamera_virtual=1");
+	return 0;
+}
+
 /* ---- the files ------------------------------------------------------------------------------------------------- */
 
 #define malloc(n)                       counted_malloc(n)
@@ -759,6 +796,7 @@ static void *test_dlsym(void *handle, const char *name);
 #define write                           test_write
 #define close                           test_close
 #define dlsym                           test_dlsym
+#define sysctlbyname                    test_sysctlbyname
 #define pthread_setname_np(name)        pthread_setname_np(pthread_self(), name)
 /* (as cameracaptured's library builds it, with iOS 27's formats; Darwin's uint64_t is an unsigned long long, and the
  * file's initializers leave the fields at the end to be zero) */
@@ -777,6 +815,7 @@ static void *test_dlsym(void *handle, const char *name);
 #undef write
 #undef close
 #undef dlsym
+#undef sysctlbyname
 
 /* CoreMedia's derived objects, as the file lays out their tables */
 static OSStatus
@@ -847,11 +886,17 @@ test_dlsym(void *handle, const char *name)
 static unsigned pictures;
 static long live_at[2];                 /* CF objects there are at the 10th picture and at the 40th */
 
+static uint8_t corner[4];               /* the last picture's: Y at the left, Y at the right, Cb, Cr */
+
 static void
 picture_given(void *block, CVPixelBufferRef pb, CMTime t)
 {
 	(void)block;
 	(void)t;
+	corner[0] = pb->plane[0][0];
+	corner[1] = pb->plane[0][pb->width - 1];
+	corner[2] = pb->plane[1][0];
+	corner[3] = pb->plane[1][1];
 	CHECK(pb != NULL && pb->width == WIDTH / 2 && pb->height == HEIGHT / 2, "a picture of the pool's size");
 	pictures++;
 	if (pictures == 10 || pictures == 40) {
@@ -1094,10 +1139,104 @@ scenario_floats_from_the_graph(void)
 	device_end();
 }
 
+/*
+ * The virtual camera: its frames are pictures and come out as they went in. No frame is read before the graph runs the
+ * stream (the host's webcam would be on), and it has the small formats, which a phone's camera does not offer.
+ */
+static void
+scenario_direct_frames(void)
+{
+	CFArrayRef both = NULL;
+
+	kernel.direct = true;
+	device_make();
+	CHECK(CFArrayGetCount(stream_of(stream_back)->formats) == 4, "four formats");
+	preview_configure(stream_back);
+	device_copy_property(device_made, CFSTR("StreamArray"), NULL, &both);
+	CHECK(stream_begin(stream_back, false) == 0, "the stream is reserved");
+	usleep(200000);
+	CHECK(kernel.header_reads > 0 && kernel.reads == 0, "reserved: %u headers and %u frames read", kernel.header_reads, kernel.reads);
+	CHECK(stream_start(stream_back) == 0, "the stream starts");
+	want_pictures = 45;
+	CHECK(wait_for(enough_pictures, 20000), "pictures given: %u", pictures);
+	CHECK(stream_stop(stream_back) == 0, "the stream stops");
+	CHECK(corner[0] == 40 && corner[1] == 200 && corner[2] == 90 && corner[3] == 160, "the frame's own colours: %u %u, %u %u",
+	    corner[0], corner[1], corner[2], corner[3]);
+	CHECK(live_at[0] == live_at[1], "nothing left behind by a frame: %ld, %ld", live_at[0], live_at[1]);
+	/* the front camera: the kernel asked for the other sensor, and its frames come */
+	CMBaseObjectRef front = (CMBaseObjectRef)CFArrayGetValueAtIndex(both, 1);
+
+	pictures = 0;
+	want_pictures = 5;
+	preview_configure(front);
+	CHECK(stream_start(front) == 0 && wait_for(enough_pictures, 20000), "the front camera's pictures: %u", pictures);
+	CHECK(kernel.sensor == 1, "sensor %u", kernel.sensor);
+	CHECK(stream_stop(front) == 0, "the front camera stops");
+	CFRelease(both);
+	device_end();
+	CHECK(outstanding == 0, "nothing the files allocated is left: %ld", outstanding);
+}
+
+/* a phone's camera has the formats it had */
+static void
+scenario_phone_formats(void)
+{
+	device_make();
+	CHECK(CFArrayGetCount(stream_of(stream_back)->formats) == 3, "three formats");
+	device_end();
+}
+
+/* the pictures made of an NV12 frame: cropped to the output's proportions, zoomed, in each of the formats, in pieces */
+static void
+scenario_direct_render(void)
+{
+	enum { W = 64, H = 48, S = 80 };
+	static uint8_t raw[S * H * 3 / 2], y[4 * 200 * 200], uv[200 * 200];
+	struct hakios_camera_frame f = { .format = HAKIOS_CAMERA_FORMAT_NV12, .width = W, .height = H, .stride = S };
+
+	for (int r = 0; r < H; r++) {
+		for (int i = 0; i < S; i++) {
+			raw[r * S + i] = i < W ? (uint8_t)(r * 4) : 255;        /* (past the pixels: never to be seen) */
+		}
+	}
+	for (int i = 0; i < S * H / 2; i++) {
+		raw[S * H + i] = i % S < W ? 128 : 255;
+	}
+	CHECK(direct_readable(&f) && direct_frame_bytes(&f) == sizeof(raw), "its shape");
+	/* 128x36 is wider than the frame: its rows 15 to 32 */
+	for (uint32_t p = 0; p < 36; p += 12) {
+		direct_render(&f, raw, 1, y, 128, uv, 128, 128, 36, p, p + 12, false);
+	}
+	CHECK(y[0] == 15 * 4 && y[35 * 128] == 32 * 4 && y[127] == 15 * 4 && uv[127] == 128, "cropped: %u to %u", y[0], y[35 * 128]);
+	/* twice as near: rows 12 to 35 */
+	direct_render(&f, raw, 2, y, 64, uv, 64, 64, 48, 0, 48, false);
+	CHECK(y[0] == 12 * 4 && y[47 * 64] == 35 * 4, "zoomed: %u to %u", y[0], y[47 * 64]);
+	direct_render(&f, raw, NAN, y, 64, uv, 64, 64, 48, 0, 48, false);
+	CHECK(y[0] == 0 && y[47 * 64] == 47 * 4, "no zoom that is no number: %u to %u", y[0], y[47 * 64]);
+	direct_render(&f, raw, 1, y, 64, uv, 64, 64, 48, 0, 48, true);
+	CHECK(y[0] == 16 && uv[0] == 128, "the video range: %u, %u", y[0], uv[0]);
+	memset(raw, 100, S * H);
+	direct_render(&f, raw, 1, y, 4 * 200, NULL, 0, 200, 200, 0, 200, false);
+	CHECK(y[0] == 100 && y[1] == 100 && y[2] == 100 && y[3] == 255 && y[4 * 199 + 2] == 100, "BGRA grey: %u %u %u %u", y[0], y[1],
+	    y[2], y[3]);
+	/* headers that are not to be read by */
+	const struct hakios_camera_frame bad[] = {
+		{ .format = 1, .width = W, .height = H, .stride = S }, { .format = 2, .width = W, .height = H, .stride = W - 2 },
+		{ .format = 2, .width = 63, .height = H, .stride = S }, { .format = 2, .width = W, .height = 1u << 31, .stride = S },
+		{ .format = 2, .width = W, .height = H, .stride = ~0u }, { .format = 2 },
+	};
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		CHECK(!direct_readable(&bad[i]), "header %zu", i);
+	}
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
 } scenarios[] = {
+	{ "direct_frames", scenario_direct_frames },
+	{ "direct_render", scenario_direct_render },
+	{ "phone_formats", scenario_phone_formats },
 	{ "frames", scenario_frames },
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },
 	{ "fault_is_final", scenario_fault_is_final },

@@ -1,6 +1,7 @@
 /*
  * /dev/hakios-camera: the phone's cameras for Darwin (boot-arg cam=5; the kernel's bsd/dev/board/camera.c,
- * whose bsd/sys/board/camera.h this is a copy of).
+ * whose bsd/sys/board/camera.h this is a copy of), or in QEMU the virtual ones, whose frames come from the host
+ * (camera_virtual=1; the kernel's bsd/dev/board/virtual_camera.c).
  *
  *   open()   the first one powers the sensor up and starts its frames (the sensor's mode: boot-arg
  *            cam_mode, else the module file's 4000x3000 one); the last close puts everything down
@@ -24,7 +25,7 @@ struct hakios_camera_frame {
 	uint32_t        header_bytes;   /* this structure's size: the frame's bytes follow */
 	uint32_t        width, height;  /* pixels */
 	uint32_t        stride;         /* bytes from one line to the next */
-	uint32_t        format;         /* 1: MIPI RAW10, four pixels in five bytes */
+	uint32_t        format;         /* HAKIOS_CAMERA_FORMAT_* */
 	uint32_t        bayer;          /* the order of a 2x2 cell: 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR */
 	uint32_t        black;          /* the black level, in 10-bit steps */
 	uint64_t        sequence;       /* the frame's number since the sensor started, from 1 */
@@ -51,6 +52,11 @@ struct hakios_camera_frame {
 
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu
 #define HAKIOS_CAMERA_NONE     0xff
+
+/* a frame's format (and a kept picture's: HAKIOS_CAMERA_KEEP) */
+#define HAKIOS_CAMERA_FORMAT_RAW10 1u  /* a sensor's: MIPI RAW10, four pixels in five bytes */
+#define HAKIOS_CAMERA_FORMAT_NV12  2u  /* a finished picture, for no picture processor: 8-bit YCbCr 4:2:0, full range,
+	                                 * BT.601: height rows of Y, then height / 2 of CbCr, each of stride bytes */
 
 enum {
 	HAKIOS_CAMERA_EXPOSURE = 1,    /* a: lines, b: gain, c: frame lines (0: the shortest that holds the exposure) */

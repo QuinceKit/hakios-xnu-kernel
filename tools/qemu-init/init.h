@@ -138,6 +138,7 @@ void command_crash(int argc, char **argv);
 void command_date(int argc, char **argv);
 void command_dmesg(int argc, char **argv);
 void command_draw(int argc, char **argv);
+void command_hostgpu(int argc, char **argv);
 void command_echo(int argc, char **argv);
 void command_fork(int argc, char **argv);
 void command_get(int argc, char **argv);
