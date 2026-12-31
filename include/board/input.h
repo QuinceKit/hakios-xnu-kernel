@@ -111,6 +111,8 @@ void hakios_battery_report(const struct hakios_battery_state *state);
 bool hakios_battery_pretend(uint32_t percent, bool plugged);
 /* a UIDeviceOrientation for a machine without a motion sensor (board/imu.c); false if it has one, or for another number */
 bool hakios_orientation_pretend(int orientation);
+/* and a movement of it: MS milliseconds to these milli-g, turning at these milli-rad/s meanwhile (both x y z) */
+bool hakios_motion_pretend(uint32_t ms, const int32_t mg[3], const int32_t rate[3]);
 /* whether the host's microphone may be listened to while Darwin records (board/virtio_sound.c); at the start it may not */
 bool hakios_microphone_allow(bool allowed);
 void hakios_net_init(void);            /* en0, if there is something to carry its frames: sys/board/net.h */

@@ -722,6 +722,66 @@ SYSCTL_NODE(_hw, OID_AUTO, sensors, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the motion 
  * without an accelerometer.
  */
 static bool pretending;
+/* a movement of the pretended device (hakios_motion_pretend()): from one pull of gravity to another, and the rates meanwhile */
+static struct {
+	uint64_t start, length_ns;      /* length_ns 0: at rest */
+	int32_t from[3], to[3], rate[3];
+} moving;
+
+/* the pretended sample as it is now; with shown_lock held */
+static void
+pretend_now(uint64_t now)
+{
+	uint64_t since;
+
+	if (moving.length_ns == 0) {
+		return;
+	}
+	absolutetime_to_nanoseconds(now - moving.start, &since);
+	if (since >= moving.length_ns) {
+		moving.length_ns = 0;
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		shown_mg[i] = moving.length_ns == 0 ? moving.to[i] :
+		    moving.from[i] + (int32_t)((moving.to[i] - moving.from[i]) * (int64_t)since / (int64_t)moving.length_ns);
+		shown_rate[i] = moving.length_ns == 0 ? 0 : moving.rate[i];
+	}
+}
+
+/*
+ * The pretended device moves for `ms' milliseconds: the accelerometer goes evenly from what it says now to `mg' (milli-g),
+ * and the gyroscope says `rate' (milli-rad/s) until it is there, then 0; both on Darwin's axes. The orientation stays.
+ */
+bool
+hakios_motion_pretend(uint32_t ms, const int32_t mg[3], const int32_t rate[3])
+{
+	uint64_t now = mach_absolute_time();
+
+	if (ms > 10000) {
+		return false;
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		if (mg[i] < -16000 || mg[i] > 16000 || rate[i] < -35000 || rate[i] > 35000) {
+			return false;
+		}
+	}
+	lck_spin_lock(&shown_lock);
+	if (!pretending) {
+		lck_spin_unlock(&shown_lock);
+		return false;
+	}
+	pretend_now(now);
+	for (unsigned i = 0; i < 3; i++) {
+		moving.from[i] = shown_mg[i];
+		moving.to[i] = mg[i];
+		moving.rate[i] = rate[i];
+	}
+	moving.start = now;
+	moving.length_ns = (uint64_t)(ms != 0 ? ms : 1) * NSEC_PER_MSEC;
+	lck_spin_unlock(&shown_lock);
+	printf("imu: a virtual one, moves to %d %d %d in %u ms\n", mg[0], mg[1], mg[2], ms);
+	return true;
+}
 
 bool
 hakios_orientation_pretend(int orientation)
@@ -738,15 +798,20 @@ hakios_orientation_pretend(int orientation)
 	lck_spin_lock(&shown_lock);
 	for (unsigned i = 0; i < 3; i++) {
 		shown_mg[i] = gravity[orientation][i];
+		shown_rate[i] = 0;
 	}
+	moving.length_ns = 0;
+	shown_rate_ok = true;
 	shown_orientation = orientation;
 	shown_time = mach_absolute_time();
 	shown_number = ++samples;
 	pretending = true;
 	lck_spin_unlock(&shown_lock);
 	PE_parse_boot_argn("motion_hid", &give_motion, sizeof(give_motion));
+	PE_parse_boot_argn("gyro_hid", &give_gyro, sizeof(give_gyro));
 	PE_parse_boot_argn("orientation_hid", &give_darwin, sizeof(give_darwin));       /* (imu_start may never have run) */
 	__atomic_store_n(&motion_for_darwin, give_darwin && give_motion ? 1 : 0, __ATOMIC_SEQ_CST);     /* (first: as the thread below) */
+	__atomic_store_n(&gyro_for_darwin, give_darwin && give_motion && give_gyro ? 1 : 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&followed_for_darwin, give_darwin ? 1 : 0, __ATOMIC_SEQ_CST);
 	printf("imu: a virtual one, %s\n", orientation_names[orientation]);
 	return true;
@@ -789,6 +854,7 @@ sysctl_sample SYSCTL_HANDLER_ARGS
 
 		absolutetime_to_nanoseconds(now - shown_time, &since);
 		if (since >= POLL_MS * NSEC_PER_MSEC) {
+			pretend_now(now);
 			shown_time = now;
 			shown_number = ++samples;
 		}

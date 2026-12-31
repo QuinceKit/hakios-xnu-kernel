@@ -90,9 +90,11 @@ struct input_device {
 };
 
 /*
- * A mouse reports up to a thousand positions a second, and backboardd sends messages about each one. Only the newest
- * is passed on, at most once for each of the screen's pictures (boot-arg fb_hz): there are two polls in one, and a move
- * waits for a little less than two, so it is every second poll.
+ * A mouse reports up to a thousand positions a second, and backboardd sends messages about each one. Only the newest is
+ * passed on, and not at every poll: there are two in one of the screen's pictures, and a move waits for a little less
+ * than two.
+ *
+ * fb_hz=N   the screen's pictures a second (60 by default; MiniIOMobileFramebuffer.cpp), and so a finger's moves
  */
 static TUNABLE(uint32_t, input_hz, "fb_hz", 60);
 
@@ -134,7 +136,33 @@ extern void ustacks_now(const char *name);
 #define KEY_F11                 87
 #define KEY_F12                 88
 
-/* "turn-N" (a UIDeviceOrientation), "mic-on" and "mic-off" */
+/* "move-MS-X-Y-Z-RX-RY-RZ": hakios_motion_pretend(); a number below 0 is written with an m before it ("m250") */
+static bool
+motion_command(const char *at)
+{
+	int32_t number[7];
+
+	for (unsigned i = 0; i < 7; i++) {
+		bool below = *at == 'm';
+		int32_t value = 0;
+
+		at += below;
+		if (*at < '0' || *at > '9') {
+			return false;
+		}
+		for (; *at >= '0' && *at <= '9' && value < 100000; at++) {
+			value = value * 10 + (*at - '0');
+		}
+		if (*at != (i < 6 ? '-' : 0)) {
+			return false;
+		}
+		at += i < 6;
+		number[i] = below ? -value : value;
+	}
+	return number[0] >= 0 && hakios_motion_pretend((uint32_t)number[0], number + 1, number + 4);
+}
+
+/* "turn-N" (a UIDeviceOrientation), "move-...", "mic-on" and "mic-off" */
 static bool
 device_command(const char *name)
 {
@@ -142,6 +170,8 @@ device_command(const char *name)
 
 	if (strncmp(name, "turn-", 5) == 0 && name[5] >= '0' && name[5] <= '9' && name[6] == 0) {
 		done = hakios_orientation_pretend(name[5] - '0');
+	} else if (strncmp(name, "move-", 5) == 0) {
+		done = motion_command(name + 5);
 	} else if (strcmp(name, "mic-on") == 0 || strcmp(name, "mic-off") == 0) {
 		done = hakios_microphone_allow(name[5] == 'n');
 	} else {
@@ -181,7 +211,7 @@ command_key(uint16_t key, uint32_t value)
 {
 	static const char plain[] =
 	    "\0\0001234567890-=\0\0qwertyuiop[]\0\0asdfghjkl;'`\0\\zxcvbnm,./\0\0\0 ";
-	static char name[32];
+	static char name[72];
 	static unsigned length;
 	static bool active, shift;
 
