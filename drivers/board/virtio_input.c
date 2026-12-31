@@ -91,9 +91,16 @@ struct input_device {
 
 /*
  * A mouse reports up to a thousand positions a second, and backboardd sends messages about each one. Only the newest
- * is passed on, at most once in this many milliseconds: a little less than two polls, so it is every second poll.
+ * is passed on, at most once for each of the screen's pictures (boot-arg fb_hz): there are two polls in one, and a move
+ * waits for a little less than two, so it is every second poll.
  */
-#define MOVE_INTERVAL_MS        12
+static TUNABLE(uint32_t, input_hz, "fb_hz", 60);
+
+static uint32_t
+poll_us(void)
+{
+	return 480000 / (input_hz >= 30 && input_hz <= 240 ? input_hz : 60);     /* (60 Hz: 8 ms) */
+}
 
 #define MAX_DEVICES     4
 static struct input_device devices[MAX_DEVICES];
@@ -249,7 +256,7 @@ send_move(struct input_device *d)
 		post_second(d, HAKIOS_TOUCH_MOVE);
 	}
 	d->move_waits = false;
-	clock_interval_to_deadline(MOVE_INTERVAL_MS, NSEC_PER_MSEC, &d->next_move);
+	clock_interval_to_deadline(poll_us() * 3 / 2, NSEC_PER_USEC, &d->next_move);
 }
 
 static void
@@ -333,7 +340,7 @@ input_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 			send_move(d);
 		}
 	}
-	clock_interval_to_deadline(8, NSEC_PER_MSEC, &deadline);
+	clock_interval_to_deadline(poll_us(), NSEC_PER_USEC, &deadline);
 	thread_call_enter_delayed(poll_call, deadline);
 }
 

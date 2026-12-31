@@ -131,6 +131,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
+| `fb_hz` | A finger's moves are passed on at most once for each of the screen's pictures (boot-arg fb_hz=N, 60 by default; see also MiniIOMobileFramebuffer.cpp). |
 | `virtio_input` | Only with boot-arg virtio_input=1: the bus address is QEMU's and means nothing on the phone. |
 
 ### `iokit/Kernel/BoardGPU.cpp`
