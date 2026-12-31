@@ -6,7 +6,9 @@ usage: touch.py STEP...
   hold X Y MS                 touch and stay
   swipe X0 Y0 X1 Y1 [MS [STAY]]  drag in MS milliseconds (default 300), and stay there for STAY before lifting
   pinch X0 Y0 X1 Y1 [MS [STAY]]  the same with two fingers: the second is always opposite to the first, as far from the
-                              middle of the screen. Away from the middle zooms in, towards it out, round it turns
+                              middle of the screen. Away from the middle zooms in, towards it out
+  turn X Y DEGREES [MS [STAY]]  two fingers, at X Y and opposite to it, go round the middle of the screen by
+                              DEGREES, clockwise (below 0: the other way), and stay as far apart
   key NAME [MS]               press a button: lock, home, volup, voldown; fivefingers = five fingers on the
                               screen for MS (held 1500 ms they end the run)
   stacks PROCESS              have the kernel print where the threads of that process are (the
@@ -19,6 +21,7 @@ Positions are fractions of the screen: 0 0 is the top left corner, 1 1 the botto
 Example, the "swipe up to open" gesture:  touch.py swipe 0.5 0.98 0.5 0.4 250
 """
 import json
+import math
 import os
 import socket
 import sys
@@ -33,7 +36,17 @@ def instance():
     except (OSError, ValueError):
         return 0
 
+SCREEN = (1125, 2436)       # pixels; only its shape matters here, and iPhones without a home button share it nearly
+
 KEYS = {'lock': 'l', 'home': 'h', 'volup': 'up', 'voldown': 'down', 'fivefingers': 'f11'}
+
+
+def turned(x, y, degrees):
+    """where X Y is after going round the middle of the screen, clockwise. A circle in pixels, not in fractions."""
+    a = math.radians(degrees)
+    right, down = (x - 0.5) * SCREEN[0], (y - 0.5) * SCREEN[1]
+    return (0.5 + (right * math.cos(a) - down * math.sin(a)) / SCREEN[0],
+            0.5 + (right * math.sin(a) + down * math.cos(a)) / SCREEN[1])
 
 
 class Qmp:
@@ -98,23 +111,35 @@ def main():
             qmp.pointer(x, y, True)
             time.sleep(ms / 1000)
             qmp.pointer(x, y, False)
-        elif step in ('swipe', 'pinch'):
-            x0, y0, x1, y1 = (float(args.pop(0)) for _ in range(4))
+        elif step in ('swipe', 'pinch', 'turn'):
+            x0, y0 = float(args.pop(0)), float(args.pop(0))
+            if step == 'turn':
+                degrees = float(args.pop(0))
+                def path(part):
+                    return turned(x0, y0, degrees * part)
+            else:
+                x1, y1 = float(args.pop(0)), float(args.pop(0))
+                def path(part):
+                    return x0 + (x1 - x0) * part, y0 + (y1 - y0) * part
             ms = float(args.pop(0)) if args and args[0][0].isdigit() else 300
             stay = float(args.pop(0)) if args and args[0][0].isdigit() else 16
             # as often as a phone's own screen says it, on time: fewer, and a refresh of the screen has nothing new
             steps = max(2, int(ms / 8))
-            qmp.pointer(x0, y0)
-            if step == 'pinch':
+            points = [path(i / steps) for i in range(steps + 1)]
+            # (before a finger is down: a circle from near one edge can reach past another, as the screen is tall)
+            if step == 'turn' and not all(0 <= part <= 1 for point in points for part in point):
+                sys.exit('touch.py: turn: the fingers would leave the screen: start nearer to the middle')
+            qmp.pointer(*points[0])
+            if step != 'swipe':
                 qmp.second_finger(True)
-            qmp.pointer(x0, y0, True)
+            qmp.pointer(*points[0], True)
             start = time.monotonic()
             for i in range(1, steps + 1):
                 time.sleep(max(0, start + ms / 1000 * i / steps - time.monotonic()))
-                qmp.pointer(x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps)
+                qmp.pointer(*points[i])
             time.sleep(stay / 1000)
-            qmp.pointer(x1, y1, False)
-            if step == 'pinch':
+            qmp.pointer(*points[-1], False)
+            if step != 'swipe':
                 qmp.second_finger(False)
         elif step == 'stacks':
             # F12, the name, Enter: the kernel's virtio keyboard driver takes it as a command

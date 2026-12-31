@@ -306,6 +306,7 @@ F:	tools/qemu-bench.sh
 F:	tools/qemu-root.sh
 F:	tools/qemu/
 F:	tools/qemu-init/
+T:	workbench/touch_test.py
 F:	drivers/board/virtio.h
 F:	drivers/iokit/HakiosHostGPU.cpp
 F:	drivers/board/virtio_blk.c
