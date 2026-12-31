@@ -68,6 +68,8 @@ typedef struct {
 	UInt8 mSMPTETime[24];
 	UInt32 mFlags, mReserved;
 } AudioTimeStamp;
+#define kAudioTimeStampSampleTimeValid          (1u << 0)
+#define kAudioTimeStampHostTimeValid            (1u << 1)
 #define kAudioFormatLinearPCM                   0x6c70636d      /* 'lpcm' */
 #define kAudioFormatFlagIsSignedInteger         (1u << 2)
 #define kAudioFormatFlagIsPacked                (1u << 3)
@@ -388,12 +390,41 @@ scenario_speaker_and_actuator(void)
 	CHECK(times_said("hakios: audio: playing\n") == 1, "said to play %u times", times_said("hakios: audio: playing\n"));
 }
 
+/*
+ * Cycles of 480 frames (10 ms), each due 30 ms ahead; one comes with 2 ms to go, and after it one is left out: the
+ * line at the stop has the late one, and the 10 ms that were not heard.
+ */
+static void
+scenario_late_cycles(void)
+{
+	AudioServerPlugInDriverRef d = plugin();
+	static int16_t samples[2 * 480];
+	AudioServerPlugInIOCycleInfo cycle = { 0 };
+
+	CHECK((*d)->StartIO(d, OBJECT_SPEAKER, 1) == 0, "the speaker starts");
+	cycle.mOutputTime.mFlags = kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid;
+	for (int i = 0; i < 20; i++) {
+		if (i == 11) {
+			continue;               /* left out */
+		}
+		cycle.mOutputTime.mSampleTime = i * 480;
+		cycle.mOutputTime.mHostTime = now_ticks + (i == 10 ? 2 : 30) * 24000;
+		CHECK((*d)->DoIOOperation(d, OBJECT_SPEAKER, OBJECT_SPEAKER_OUTPUT, 1, kAudioServerPlugInIOOperationWriteMix, 480, &cycle,
+		    samples, NULL) == 0, "the speaker's mix");
+		now_ticks += 240000;
+	}
+	CHECK((*d)->StopIO(d, OBJECT_SPEAKER, 1) == 0, "the speaker stops");
+	CHECK(strstr(said_text, "19 cycles of 480 frames, 1 of them late, 10 ms left out; the least early 2.0 ms") != NULL,
+	    "the line at the stop: %s", said_text);
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "volume", scenario_volume },
 		{ "speaker_and_actuator", scenario_speaker_and_actuator },
+		{ "late_cycles", scenario_late_cycles },
 	};
 
 	if (argc < 2) {

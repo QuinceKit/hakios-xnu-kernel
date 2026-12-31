@@ -273,6 +273,11 @@ static pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t volume_lock = PTHREAD_MUTEX_INITIALIZER;
 static int sink = -1;                   /* /dev/hakios-audio */
 static Float64 ticks_per_frame;
+/*
+ * How much earlier than due the speaker's frames are to be written, as the audio server is told: 43 ms. On an emulated
+ * processor a thread now and then wakes late; the margin hides that.
+ */
+#define SAFETY_FRAMES           2048
 static UInt64 written, refused;         /* frames since the speaker's I/O started */
 static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (Darwin sets it once it routes there) */
@@ -599,8 +604,10 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			 */
 			WORD(CLOCK_DOMAIN);
 			break;
-		case kAudioDevicePropertyLatency:
 		case kAudioDevicePropertySafetyOffset:
+			WORD(scope != kAudioObjectPropertyScopeInput && d->object == OBJECT_SPEAKER ? SAFETY_FRAMES : 0);
+			break;
+		case kAudioDevicePropertyLatency:
 		case kAudioDevicePropertyIsHidden:
 			WORD(0);
 			break;
@@ -1028,6 +1035,36 @@ codec_read(int16_t *samples, UInt32 frames)
 static void haptic_open(void);
 static void haptic_stopped(void);
 
+/*
+ * How the speaker's cycles came, for the line said when it stops: a cycle's frames are due at its output time, and a
+ * thread that woke too late leaves whole cycles out, which is heard as a gap. (Counted on the I/O thread, said off it.)
+ */
+static struct {
+	UInt64 cycles, short_of_time, left_out; /* ...given with less than half a cycle to go; frames never given */
+	Float64 next;                           /* the sample time the next cycle's frames should have */
+	UInt32 frames;                          /* in a cycle, the latest */
+	Float64 least;                          /* the least time a cycle was early, in frames */
+} timing;
+
+static void
+time_cycle(const AudioServerPlugInIOCycleInfo *cycle, UInt32 frames)
+{
+	Float64 at, early;
+
+	if (cycle == NULL || !(cycle->mOutputTime.mFlags & kAudioTimeStampSampleTimeValid)) {
+		return;
+	}
+	at = cycle->mOutputTime.mSampleTime;
+	early = ((Float64)cycle->mOutputTime.mHostTime - (Float64)mach_absolute_time()) / ticks_per_frame;
+	if (timing.cycles++ != 0 && at > timing.next) {
+		timing.left_out += (UInt64)(at - timing.next);
+	}
+	timing.next = at + frames;
+	timing.frames = frames;
+	timing.short_of_time += early < frames / 2.0;
+	timing.least = timing.cycles == 1 || early < timing.least ? early : timing.least;
+}
+
 static OSStatus
 start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
 {
@@ -1044,6 +1081,7 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 		__atomic_store_n(&d->anchor, mach_absolute_time(), __ATOMIC_RELEASE);
 		if (d->object == OBJECT_SPEAKER) {
 			written = refused = 0;
+			memset(&timing, 0, sizeof(timing));
 		}
 	}
 	pthread_mutex_unlock(&lock);
@@ -1084,6 +1122,9 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 		} else if (d->output != 0) {
 			say("hakios: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n", written / HAKIOS_AUDIO_RATE,
 			    written % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, refused, HAKIOS_AUDIO_DEVICE);
+			say("hakios: audio: %llu cycles of %u frames, %llu of them late, %llu ms left out; the least early %.1f ms\n",
+			    timing.cycles, (unsigned)timing.frames, timing.short_of_time, timing.left_out * 1000 / HAKIOS_AUDIO_RATE,
+			    timing.least * 1000 / HAKIOS_AUDIO_RATE);
 		}
 	}
 	pthread_mutex_unlock(&io_lock);
@@ -1204,7 +1245,7 @@ actuator_write(const int16_t *samples, UInt32 frames)
 
 static OSStatus
 do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, AudioObjectID stream,
-    __unused UInt32 client, UInt32 operation, UInt32 frames, __unused const AudioServerPlugInIOCycleInfo *cycle, void *buffer,
+    __unused UInt32 client, UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo *cycle, void *buffer,
     __unused void *secondary)
 {
 	const struct device *d = device_of(stream);
@@ -1220,6 +1261,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
 		actuator_write(buffer, frames);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
+		time_cycle(cycle, frames);
 		/* the kernel takes it all or leaves it: this thread must not wait */
 		if (sink < 0 || write(sink, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0) {
 			refused += frames;
