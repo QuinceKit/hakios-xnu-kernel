@@ -142,7 +142,9 @@ KEPT_DIRS = ('System/Library/PrivateFrameworks/SpotlightResources.framework/Requ
              # ContextKit's own asset (98 MB): without it com.apple.siri.context answers duetexpertd's screen-time
              # categories with "Feature is disabled or unavailable" (Code=7), duetexpertd retrieves "no valid category
              # mappings", and SpringBoard's App Library gets a nil category map: its folders stay empty (Pixel 7 Pro, ic15).
-             'System/Library/PreinstalledAssetsV2/RequiredByOs/com_apple_MobileAsset_ContextKit/')
+             'System/Library/PreinstalledAssetsV2/RequiredByOs/com_apple_MobileAsset_ContextKit/',
+             # the ringtones and alert tones (44 MB): Settings lists them by name, and without the files plays nothing
+             'Library/Ringtones/')
 # --metal is the image for the flash, with 8.4 GB of room (SYSTEM_END) rather than a RAM disk's: there the frameworks'
 # resources go in whole -- the machine-learning models, the .bin and .dat tables and whatever is bigger than SMALL,
 # which select-system.py leaves out for the RAM disk -- but for sound and video and other languages' strings (about
