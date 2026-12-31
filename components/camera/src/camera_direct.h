@@ -61,15 +61,21 @@ direct_clamp(int v)
 	return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v;
 }
 
+/* a picture in memory, NV12 of the full range */
+struct direct_picture {
+	const uint8_t *y, *uv;
+	size_t y_stride, uv_stride;
+	uint32_t width, height;
+};
+
 /*
- * The rows from FIRST to END (even) of a WIDTH x HEIGHT picture: the frame's middle with the picture's proportions, 1/ZOOM
- * of it each way, each pixel the frame's nearest. UV NULL: Y is BGRA; else NV12, of the full or the video range.
+ * The rows from FIRST to END (even) of a WIDTH x HEIGHT picture: the source's middle with the picture's proportions, 1/ZOOM
+ * of it each way, each pixel the source's nearest. UV NULL: Y is BGRA; else NV12, of the full or the video range.
  */
 static inline void
-direct_render(const struct hakios_camera_frame *f, const uint8_t *raw, double zoom, uint8_t *y, size_t y_stride, uint8_t *uv,
-    size_t uv_stride, uint32_t width, uint32_t height, uint32_t first, uint32_t end, bool video_range)
+direct_scale(const struct direct_picture *f, double zoom, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, uint32_t first, uint32_t end, bool video_range)
 {
-	const uint8_t *source_uv = raw + (size_t)f->stride * f->height;
 	double wide = f->width, high = f->height;
 	uint32_t column[DIRECT_MOST];
 	uint8_t luma[256], chroma[256];
@@ -96,7 +102,7 @@ direct_render(const struct hakios_camera_frame *f, const uint8_t *raw, double zo
 
 	for (uint32_t r = first; r < end && r < height; r++) {
 		uint32_t line = direct_at(&rows, r);
-		const uint8_t *sy = raw + (size_t)line * f->stride, *sc = source_uv + (size_t)(line / 2) * f->stride;
+		const uint8_t *sy = f->y + line * f->y_stride, *sc = f->uv + line / 2 * f->uv_stride;
 		uint8_t *out = y + r * y_stride;
 
 		if (uv == NULL) {
@@ -127,6 +133,52 @@ direct_render(const struct hakios_camera_frame *f, const uint8_t *raw, double zo
 			}
 		}
 	}
+}
+
+/* direct_scale() of a frame of the kernel's */
+static inline void
+direct_render(const struct hakios_camera_frame *f, const uint8_t *raw, double zoom, uint8_t *y, size_t y_stride, uint8_t *uv,
+    size_t uv_stride, uint32_t width, uint32_t height, uint32_t first, uint32_t end, bool video_range)
+{
+	struct direct_picture p = { raw, raw + (size_t)f->stride * f->height, f->stride, f->stride, f->width, f->height };
+
+	direct_scale(&p, zoom, y, y_stride, uv, uv_stride, width, height, first, end, video_range);
+}
+
+/*
+ * Where the preview's picture goes. iOS's preview is as large as the screen, OUT_WIDTH x OUT_HEIGHT and upright, and the
+ * camera's picture, SOURCE_WIDTH x SOURCE_HEIGHT and on its side, is to fill its width with its middle at CENTRE of the
+ * screen's height (0 to 1, as a buffer lies that is turned by 90; seen on both cameras). What is above and below it is not the picture's. The buffer made for that lies on its side as the
+ * picture does and is turned afterwards by DEGREES, 90 or 270: CANVAS_WIDTH x CANVAS_HEIGHT, the picture's columns from
+ * LEFT, PICTURE_WIDTH of them. All are even. False: the sizes or the turn are none this can do.
+ */
+struct direct_place {
+	uint32_t canvas_width, canvas_height, left, picture_width;
+};
+
+static inline bool
+direct_place(uint32_t source_width, uint32_t source_height, uint32_t out_width, uint32_t out_height, double centre, int degrees,
+    struct direct_place *p)
+{
+	if (source_width < 16 || source_height < 16 || source_width > DIRECT_MOST || source_height > DIRECT_MOST || out_width < 16 ||
+	    out_height < 16 || out_width > DIRECT_MOST || out_height > DIRECT_MOST || (degrees != 90 && degrees != 270)) {
+		return false;
+	}
+	centre = centre > 0 && centre < 1 ? centre : 0.5;
+	if (degrees == 270) {
+		centre = 1 - centre;
+	}
+	p->canvas_width = out_height & ~1u;
+	p->canvas_height = out_width & ~1u;
+	uint64_t wide = (uint64_t)p->canvas_height * source_width / source_height;
+
+	/* (a picture longer than the screen: its middle, as direct_scale() takes it) */
+	p->picture_width = (uint32_t)(wide < p->canvas_width ? wide : p->canvas_width) & ~1u;
+	double left = centre * p->canvas_width - p->picture_width / 2.0;
+	uint32_t most = p->canvas_width - p->picture_width;
+
+	p->left = (left <= 0 ? 0 : left >= most ? most : (uint32_t)left) & ~1u;
+	return p->picture_width >= 16;
 }
 
 #endif /* CAMERA_DIRECT_H */

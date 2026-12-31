@@ -50,6 +50,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
+#include "camera_direct.h"
 
 static int torch = -1;                  /* /dev/hakios-torch */
 static Class device_class, stream_class;
@@ -59,6 +60,7 @@ static unsigned level_said;
 static void
 say(const char *format, ...) __printflike(1, 2);
 static void preview_path(void);
+static void stitcher_render(id self, SEL selector, void *sample_buffer, id input);
 
 static void
 say(const char *format, ...)
@@ -601,9 +603,10 @@ camera_init(void)
 	 * one camera here, and its Core Image kernels (BWPreviewStitcherNodeCoreImageArchive's, compiled anew by
 	 * our Metal compiler) gave pictures of zeros: the preview's frames were displayed (BWImageQueueSinkNode, about
 	 * 8 a second) and every one of them was black, green where the zoom button's glass took its colour. The wide
-	 * camera's buffer is passed on as it is; the Preview Scaler after it makes it the preview's size.
+	 * camera's buffer is passed on as it is; the Preview Scaler after it makes it the preview's size. (The virtual
+	 * camera's is put in its place on the screen first: stitcher_render().)
 	 */
-	replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
+	replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)stitcher_render, NULL);
 	if (replace("BWNodeOutput", "emitSampleBuffer:", "v@:^{}", (IMP)emit_sample_buffer, &was)) {
 		original_emit = (emit_fn)was;
 	}
@@ -639,6 +642,184 @@ stitcher_set_rotation(id self, SEL sel, int degrees)
 {
 	stitcher_rotation = degrees;
 	original_stitcher_rotation(self, sel, degrees);
+}
+
+/*
+ * iOS's preview is as large as the screen: the photograph's picture in its middle, and round it what the ultra wide
+ * camera sees, which Camera.app covers where it is not to be seen. The stitcher puts the two together. With the stitcher
+ * passed by, the Preview Scaler made the picture itself as large as the screen: 1.6 times too high (a circle was an
+ * egg). Here the virtual camera's picture is scaled to the screen's width and put where the graph told the stitcher the
+ * picture's middle is; the rest is black. The Preview Scaler then only turns the buffer.
+ */
+extern bool hakios_camera_gives_pictures;               /* camera_device.c: the frames are the virtual camera's */
+static pthread_mutex_t place_lock = PTHREAD_MUTEX_INITIALIZER;
+static CVPixelBufferPoolRef place_pool;
+static struct direct_place place_of_pool;
+static OSType format_of_pool;
+
+static bool
+ivar_read(id self, const char *name, const char *type, void *value, size_t size)
+{
+	Ivar v = class_getInstanceVariable(object_getClass(self), name);
+	const char *is = v != NULL ? ivar_getTypeEncoding(v) : NULL;
+
+	if (is == NULL || strncmp(is, type, strlen(type)) != 0) {
+		return false;
+	}
+	memcpy(value, (const char *)self + ivar_getOffset(v), size);
+	return true;
+}
+
+static CVPixelBufferRef
+place_buffer(const struct direct_place *p, OSType format)
+{
+	CVPixelBufferRef made = NULL;
+
+	if (place_pool == NULL || memcmp(p, &place_of_pool, sizeof(*p)) != 0 || format != format_of_pool) {
+		CFMutableDictionaryRef want = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks), surface = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+		int numbers[3] = { (int)p->canvas_width, (int)p->canvas_height, (int)format };
+		CFStringRef keys[3] = { kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey };
+
+		for (int i = 0; i < 3; i++) {
+			CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &numbers[i]);
+
+			CFDictionarySetValue(want, keys[i], n);
+			CFRelease(n);
+		}
+		CFDictionarySetValue(want, kCVPixelBufferIOSurfacePropertiesKey, surface);
+		if (place_pool != NULL) {
+			CVPixelBufferPoolRelease(place_pool);
+			place_pool = NULL;
+		}
+		(void)CVPixelBufferPoolCreate(NULL, NULL, want, &place_pool);
+		CFRelease(surface);
+		CFRelease(want);
+		place_of_pool = *p;
+		format_of_pool = format;
+	}
+	if (place_pool != NULL) {
+		(void)CVPixelBufferPoolCreatePixelBuffer(NULL, place_pool, &made);
+	}
+	return made;
+}
+
+/* the picture FROM in its place in TO, black before and after it */
+static void
+place_picture(CVPixelBufferRef from, CVPixelBufferRef to, const struct direct_place *p, bool video_range)
+{
+	struct direct_picture f = {
+		.y = CVPixelBufferGetBaseAddressOfPlane(from, 0), .uv = CVPixelBufferGetBaseAddressOfPlane(from, 1),
+		.y_stride = CVPixelBufferGetBytesPerRowOfPlane(from, 0), .uv_stride = CVPixelBufferGetBytesPerRowOfPlane(from, 1),
+		.width = (uint32_t)CVPixelBufferGetWidth(from), .height = (uint32_t)CVPixelBufferGetHeight(from),
+	};
+	uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(to, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(to, 1);
+	size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(to, 0), uv_stride = CVPixelBufferGetBytesPerRowOfPlane(to, 1);
+	uint32_t right = p->left + p->picture_width, after = p->canvas_width - right;
+
+	for (uint32_t r = 0; r < p->canvas_height; r++) {
+		memset(y + r * y_stride, video_range ? 16 : 0, p->left);
+		memset(y + r * y_stride + right, video_range ? 16 : 0, after);
+		if (r % 2 == 0) {
+			memset(uv + r / 2 * uv_stride, 128, p->left);
+			memset(uv + r / 2 * uv_stride + right, 128, after);
+		}
+	}
+	/* (the values are the source's range already: nothing to convert) */
+	direct_scale(&f, 1, y + p->left, y_stride, uv + p->left, uv_stride, p->picture_width, p->canvas_height, 0, p->canvas_height,
+	    false);
+}
+
+/* a sample buffer of BUFFER with all that is known of SAMPLE, or NULL */
+static CMSampleBufferRef
+sample_with_buffer(CMSampleBufferRef sample, CVPixelBufferRef buffer)
+{
+	CMVideoFormatDescriptionRef format = NULL;
+	CMSampleTimingInfo timing;
+	CMSampleBufferRef made = NULL;
+	CVPixelBufferRef was = CMSampleBufferGetImageBuffer(sample);
+
+	CVBufferPropagateAttachments(was, buffer);
+	if (CMSampleBufferGetSampleTimingInfo(sample, 0, &timing) != 0 ||
+	    CMVideoFormatDescriptionCreateForImageBuffer(NULL, buffer, &format) != 0) {
+		return NULL;
+	}
+	if (CMSampleBufferCreateReadyWithImageBuffer(NULL, buffer, format, &timing, &made) == 0) {
+		static const CMAttachmentMode modes[2] = { kCMAttachmentMode_ShouldNotPropagate, kCMAttachmentMode_ShouldPropagate };
+
+		for (int i = 0; i < 2; i++) {
+			CFDictionaryRef all = CMCopyDictionaryOfAttachments(NULL, sample, modes[i]);
+
+			if (all != NULL) {
+				CMSetAttachments(made, all, modes[i]);
+				CFRelease(all);
+			}
+		}
+	}
+	CFRelease(format);
+	return made;
+}
+
+static CMSampleBufferRef
+placed_sample(id stitcher, CMSampleBufferRef sample)
+{
+	static int told;
+	CVPixelBufferRef from = CMSampleBufferGetImageBuffer(sample), to;
+	OSType format = from != NULL ? CVPixelBufferGetPixelFormatType(from) : 0;
+	bool video_range = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+	struct direct_place p;
+	int out[2] = { 0, 0 };
+	double centre[2] = { 0.5, 0.5 };
+	CMSampleBufferRef made = NULL;
+
+	if (!video_range && format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+		return NULL;
+	}
+	if (!ivar_read(stitcher, "_outputDimensions", "{?=\"width\"i\"height\"i}", out, sizeof(out)) &&
+	    !ivar_read(stitcher, "_outputDimensions", "{?=ii}", out, sizeof(out))) {
+		return NULL;
+	}
+	(void)ivar_read(stitcher, "_primaryCaptureRectCenter", "{CGPoint=", centre, sizeof(centre));
+	if (out[0] <= 0 || out[1] <= 0 || !direct_place((uint32_t)CVPixelBufferGetWidth(from), (uint32_t)CVPixelBufferGetHeight(from),
+	    (uint32_t)out[0], (uint32_t)out[1], centre[0], stitcher_rotation >= 0 ? stitcher_rotation : 90, &p)) {
+		return NULL;
+	}
+	to = place_buffer(&p, format);
+	if (to == NULL) {
+		return NULL;
+	}
+	if (CVPixelBufferLockBaseAddress(from, kCVPixelBufferLock_ReadOnly) == 0) {
+		if (CVPixelBufferLockBaseAddress(to, 0) == 0) {
+			place_picture(from, to, &p, video_range);
+			CVPixelBufferUnlockBaseAddress(to, 0);
+			made = sample_with_buffer(sample, to);
+		}
+		CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
+	}
+	if (told < 4 && made != NULL) {
+		told++;
+		say("hakios: cameracaptured: the preview's picture is %u of %u wide from %u (screen %dx%d, middle at %.3f, %.3f, turned %d)\n",
+		    p.picture_width, p.canvas_width, p.left, out[0], out[1], centre[0], centre[1], stitcher_rotation);
+	}
+	CVPixelBufferRelease(to);
+	return made;
+}
+
+static void
+stitcher_render(id self, SEL selector, void *sample_buffer, id input)
+{
+	CMSampleBufferRef placed = NULL;
+
+	if (sample_buffer != NULL && hakios_camera_gives_pictures) {
+		pthread_mutex_lock(&place_lock);
+		placed = placed_sample(self, sample_buffer);
+		pthread_mutex_unlock(&place_lock);
+	}
+	gnr_render(self, selector, placed != NULL ? placed : sample_buffer, input);
+	if (placed != NULL) {
+		CFRelease(placed);
+	}
 }
 
 static void

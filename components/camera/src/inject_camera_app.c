@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 typedef struct { double x, y, w, h; } rect;
@@ -216,6 +217,54 @@ hook_layout(void)
 	}
 }
 
+/* the virtual camera's: camera_virtual=1 among the kernel's boot-args */
+static bool
+camera_is_virtual(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const char *at;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return false;
+	}
+	at = strstr(args, "camera_virtual=1");
+	return at != NULL && (at == args || at[-1] == ' ') && (at[16] == '\0' || at[16] == ' ');
+}
+
+/*
+ * An iPhone 11's Camera.app starts at a zoom of 2, which with its two cameras in one is the wide one's whole picture.
+ * With the virtual camera there is the wide one alone, and 2 is the middle of its picture: 1 instead.
+ */
+static double
+default_zoom(void)
+{
+	return 1;
+}
+
+static void
+hook_default_zoom(void)
+{
+	static const char *const names[] = {
+		"defaultZoomFactorForGraphConfiguration:captureOrientation:customLens:outputToExternalStorage:overrodeWithForcedZoomValue:",
+		"defaultZoomFactorForGraphConfiguration:captureOrientation:",
+		"defaultZoomFactorForMode:device:videoConfiguration:captureOrientation:",
+	};
+	Class c = objc_getClass("CAMCaptureCapabilities");
+	int hooked = 0;
+
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		Method m = c != Nil ? class_getInstanceMethod(c, sel_registerName(names[i])) : NULL;
+		const char *types = m != NULL ? method_getTypeEncoding(m) : NULL;
+
+		if (types != NULL && types[0] == 'd') {
+			method_setImplementation(m, (IMP)default_zoom);
+			hooked++;
+		}
+	}
+	say("hakios: Camera: starts at a zoom of 1 (%d methods)\n", hooked);
+}
+
 __attribute__((constructor))
 static void
 camera_app_init(void)
@@ -237,5 +286,8 @@ camera_app_init(void)
 	original_set_bounds = (void (*)(id, SEL, rect))method_setImplementation(bounds, (IMP)set_bounds);
 	original_set_frame = (void (*)(id, SEL, rect))method_setImplementation(frame, (IMP)set_frame);
 	hook_layout();
+	if (camera_is_virtual()) {
+		hook_default_zoom();
+	}
 	say("hakios: Camera: a sublayer of the preview layer without a size takes the preview's\n");
 }

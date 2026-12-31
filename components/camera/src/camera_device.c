@@ -54,6 +54,8 @@
 #include <time.h>
 #include <unistd.h>
 #include "camera_direct.h"
+
+bool hakios_camera_gives_pictures;      /* the frames are the virtual camera's (inject_capture.c places its preview) */
 #include "camera_isp.h"
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -344,7 +346,7 @@ struct fmt {
 	int             fes_width, fes_height, crop_width, crop_height;
 	bool            virtual_only;   /* offered with the virtual camera alone: the phones' list stays as it was proven */
 };
-#define FORMATS 4
+#define FORMATS 5
 
 /* ---- the formats ----------------------------------------------------------------------------------- */
 
@@ -494,14 +496,18 @@ static const struct camera {
 	 * CMCapture.framework/N104/AVCaptureSession.plist: "Photo", "Video-FullSensor-FES-30" (1080p and 720p at
 	 * 30 and the High preset), "Video-60" (back) or "Video-30" (front: UHD). None of D22's would match.
 	 * With the virtual camera also "Video-4by3-Low-Resolution", which the 640x480, 352x288, Medium and Low
-	 * presets are made of.
+	 * presets are made of, and before the FES one the same with the photograph's crop: the companion of "Photo"
+	 * (FESCompanionFormats) Camera.app's photo mode runs at 30 a second. Matched by the video's, a photograph was cut
+	 * to 16:9.
 	 */
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
-	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
+	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4032, 3024, true },
+	    { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
 	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 },
 	    { 4224, 3176, 120, false, 1440, 1080, 4032, 3024, true } }, 0x0503, 2.0 },  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
 	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
-	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
+	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 3024, true },
+	    { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
 	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 },
 	    { 4032, 3024, 60, false, 1136, 852, 4032, 3024, true } }, 0x0514, 1.0 },
 #else
@@ -547,6 +553,31 @@ struct stream {
 	uint64_t        frames, stills_given;
 	uint32_t        stills_pending;         /* photographs on their own queue, not made yet (still_queue) */
 };
+
+/* the virtual camera's: camera_virtual=1 among the kernel's boot-args */
+static bool
+camera_is_virtual(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const char *at;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return false;
+	}
+	at = strstr(args, "camera_virtual=1");
+	return at != NULL && (at == args || at[-1] == ' ') && (at[16] == '\0' || at[16] == ' ');
+}
+
+/*
+ * The ZoomFactor that is the whole sensor. The virtual camera's is 1, as its camera information says: with 2 the graph
+ * cut a photograph to its middle half once more, and an app that asked for 2 saw no change.
+ */
+static double
+base_zoom(const struct stream *s)
+{
+	return s != NULL && s->camera->base_zoom > 0 && !camera_is_virtual() ? s->camera->base_zoom : 1;
+}
 
 static struct stream *
 stream_of(CMBaseObjectRef o)
@@ -796,7 +827,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		/* (in the sensor's own terms: what the graph asked over the camera's base zoom, never less than the whole sensor;
 		 * NaN: 1, not a NaN crop) */
-		double base = s->camera->base_zoom > 0 ? s->camera->base_zoom : 1;
+		double base = base_zoom(s);
 
 		s->zoom_asked = (float)zoom;
 		zoom = zoom / base;
@@ -960,21 +991,6 @@ struct render_job {
 
 static uint64_t render_wall, render_busy, render_cpu_ns;   /* (the moving picture's jobs since the last "timing:" line) */
 
-/* the virtual camera's: camera_virtual=1 among the kernel's boot-args */
-static bool
-camera_is_virtual(void)
-{
-	char args[1024] = "";
-	size_t size = sizeof(args) - 1;
-	const char *at;
-
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
-		return false;
-	}
-	at = strstr(args, "camera_virtual=1");
-	return at != NULL && (at == args || at[-1] == ' ') && (at[16] == '\0' || at[16] == ' ');
-}
-
 static void
 render_piece(void *context, size_t i)
 {
@@ -1123,7 +1139,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	 */
 	/* (in the units it asked in: the sensor's zoom times the camera's base, or what it asked when that was less) */
 	{
-		double base = st_of != NULL && st_of->camera->base_zoom > 0 ? st_of->camera->base_zoom : 1, asked = st_of != NULL ? st_of->zoom_asked : 0;
+		double base = base_zoom(st_of), asked = st_of != NULL ? st_of->zoom_asked : 0;
 		double applied = isp->zoom * base;
 
 		md_put(m, MD_ZOOM, number_f(asked > 0 && asked < applied ? asked : applied));
@@ -1713,6 +1729,7 @@ worker(void *context)
 				say("no memory for a frame of %zu bytes", bytes);
 				break;
 			}
+			hakios_camera_gives_pictures = head.format == HAKIOS_CAMERA_FORMAT_NV12;
 			say("frames of %ux%u from the kernel (the %s)", head.width, head.height, s->camera->name);
 			continue;
 		}
@@ -2166,8 +2183,10 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	CFDictionaryRef f[FORMATS];
 	int n = 0;
 
-	for (; n < FORMATS && camera->formats[n].width != 0 && (!camera->formats[n].virtual_only || camera_is_virtual()); n++) {
-		f[n] = format(&camera->formats[n], false, camera->fov);
+	for (int i = 0; i < FORMATS && camera->formats[i].width != 0; i++) {
+		if (!camera->formats[i].virtual_only || camera_is_virtual()) {
+			f[n++] = format(&camera->formats[i], false, camera->fov);
+		}
 	}
 	s->formats = CFArrayCreate(NULL, (const void **)f, n, &kCFTypeArrayCallBacks);
 	s->supported = supported(stream_props, sizeof(stream_props) / sizeof(stream_props[0]));

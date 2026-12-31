@@ -1150,7 +1150,7 @@ scenario_direct_frames(void)
 
 	kernel.direct = true;
 	device_make();
-	CHECK(CFArrayGetCount(stream_of(stream_back)->formats) == 4, "four formats");
+	CHECK(CFArrayGetCount(stream_of(stream_back)->formats) == 5, "five formats");
 	preview_configure(stream_back);
 	device_copy_property(device_made, CFSTR("StreamArray"), NULL, &both);
 	CHECK(stream_begin(stream_back, false) == 0, "the stream is reserved");
@@ -1219,6 +1219,17 @@ scenario_direct_render(void)
 	direct_render(&f, raw, 1, y, 4 * 200, NULL, 0, 200, 200, 0, 200, false);
 	CHECK(y[0] == 100 && y[1] == 100 && y[2] == 100 && y[3] == 255 && y[4 * 199 + 2] == 100, "BGRA grey: %u %u %u %u", y[0], y[1],
 	    y[2], y[3]);
+	/* the preview: a 4:3 picture on an iPhone 11's screen, its middle above the screen's, turned either way */
+	struct direct_place at;
+
+	CHECK(direct_place(1654, 1240, 828, 1792, 0.46, 90, &at) && at.canvas_width == 1792 && at.canvas_height == 828 &&
+	    at.picture_width == 1104 && at.left == 272, "placed: %u of %u from %u", at.picture_width, at.canvas_width, at.left);
+	CHECK(direct_place(1654, 1240, 828, 1792, 0.46, 270, &at) && at.left == 414, "turned the other way: %u", at.left);
+	CHECK(direct_place(1654, 1240, 828, 1792, 0.01, 90, &at) && at.left == 0, "never off the screen's top: %u", at.left);
+	CHECK(direct_place(1654, 1240, 828, 1792, NAN, 90, &at) && at.left == 344, "no middle given: %u", at.left);
+	CHECK(direct_place(1920, 1080, 828, 1000, 0.5, 90, &at) && at.picture_width == 1000 && at.left == 0, "longer than the screen");
+	CHECK(!direct_place(0, 1240, 828, 1792, 0.5, 90, &at) && !direct_place(1654, 1240, 828, 1792, 0.5, 0, &at) &&
+	    !direct_place(1654, 1240, 1u << 31, 1792, 0.5, 90, &at), "what it cannot place");
 	/* headers that are not to be read by */
 	const struct hakios_camera_frame bad[] = {
 		{ .format = 1, .width = W, .height = H, .stride = S }, { .format = 2, .width = W, .height = H, .stride = W - 2 },
