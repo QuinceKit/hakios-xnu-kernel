@@ -503,6 +503,8 @@ echo "/hakios/lib/libhakios-locationd.dylib locationd" >> $T/etc/inject.conf
 echo "/hakios/lib/libhakios-ogl.dylib backboardd" >> $T/etc/inject.conf
 # the icons are kept as they are drawn, not compressed (src: darwin/userland/inject_icons.c)
 echo "/hakios/lib/libhakios-icons.dylib iconservicesagent" >> $T/etc/inject.conf
+# the photo library makes its small pictures upright (darwin/userland/heic_vt.c)
+echo "/hakios/lib/libhakios-heic.dylib assetsd" >> $T/etc/inject.conf
 # Weather and the programs of its bundle that link WeatherCore (and the two others that do): the state Weather
 # saves written in the order it is read, so it reads back at launch (darwin/userland/inject_weather.c; WeatherCore's
 # part in every one of them, Weather's own only in Weather)

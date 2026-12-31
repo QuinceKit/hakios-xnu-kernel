@@ -1,6 +1,6 @@
 /*
  * HEIC PICTURES DECODED BY VIDEOTOOLBOX, NOT BY ITS TILE DECODER. Linked into libhakios-statusbar.dylib (every
- * application) and libhakios-sb.dylib (SpringBoard).
+ * application), libhakios-sb.dylib (SpringBoard) and libhakios-heic.dylib (assetsd, the photo library).
  *
  * No HEIC picture decoded on this phone: ImageIO handed back an image of the right size with not one pixel in it --
  * the App Store's icons (124x124Icon.ApSiOS01-60.heic, every pixel's alpha 0 when CoreAnimation got it), and any
@@ -21,6 +21,10 @@
  * unless the caller said otherwise. Neither MobileGestalt's answer nor kCMPhotoDecompressionContainerOption_
  * PreferSoftwareCodec changes the choice; AccelerationMode 2 (hardware) still fails, as it should here.
  *
+ * CMPhotoDecompressionContainerJFIFTranscode, HEIC to JPEG in one call, fails in the same way (its options are the second
+ * argument). assetsd makes the library's small pictures with it; without it ImageIO decoded and encoded instead, and a
+ * photograph's turn was lost on that way: the small pictures lay on their side.
+ *
  * ImageIO's calls into CMPhoto go through stubs, so dyld's interposing reaches them; calls inside one shared cache
  * image do not, which is why the fix is here and not at VideoToolbox. CMPhoto is weakly linked: a process without
  * it loses only this.
@@ -35,6 +39,7 @@ extern long CMPhotoDecompressionContainerDecodeImageForIndexAsync(void *, void *
     void *) __attribute__((weak_import));
 extern long CMPhotoDecompressionContainerDecodeImageForIndexAsyncF(void *, void *, void *, void *, void *, void *, void *,
     void *) __attribute__((weak_import));
+extern long CMPhotoDecompressionContainerJFIFTranscode(void *, void *, long, long, void *) __attribute__((weak_import));
 
 /* the options with UseVTDecompression in them (a new dictionary, released by the caller), or NULL to pass them as they are */
 static CFDictionaryRef
@@ -73,6 +78,18 @@ HEIC_VT(CMPhotoDecompressionContainerCreateThumbnailImageForIndex)
 HEIC_VT(CMPhotoDecompressionContainerDecodeImageForIndexAsync)
 HEIC_VT(CMPhotoDecompressionContainerDecodeImageForIndexAsyncF)
 
+static long
+vt_transcode(void *container, void *options, long index, long limit, void *made)
+{
+	CFDictionaryRef o = with_vt(options);
+	long r = CMPhotoDecompressionContainerJFIFTranscode(container, o != NULL ? (void *)o : options, index, limit, made);
+
+	if (o != NULL) {
+		CFRelease(o);
+	}
+	return r;
+}
+
 __attribute__((used)) static struct {
 	const void *replacement, *original;
 } heic_vt_interposers[] __attribute__((section("__DATA,__interpose"))) = {
@@ -84,4 +101,5 @@ __attribute__((used)) static struct {
 	  (const void *)CMPhotoDecompressionContainerDecodeImageForIndexAsync },
 	{ (const void *)vt_CMPhotoDecompressionContainerDecodeImageForIndexAsyncF,
 	  (const void *)CMPhotoDecompressionContainerDecodeImageForIndexAsyncF },
+	{ (const void *)vt_transcode, (const void *)CMPhotoDecompressionContainerJFIFTranscode },
 };
