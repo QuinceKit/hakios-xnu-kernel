@@ -1291,6 +1291,31 @@ scenario_direct_render(void)
 	CHECK(!direct_turned(&small, &turn, ty, 4, tuv, 4, 4, 2), "a part that is not in the picture");
 	turn = (struct direct_turn){ 0, 0, 4, 2, 45, false, false, false, false };
 	CHECK(!direct_turned(&small, &turn, ty, 4, tuv, 4, 4, 2), "a turn it cannot do");
+	/* the ways that take many pixels at once give what the ways that take one do: a picture wide enough for both */
+	static uint8_t many[48 * 3 / 2 * 80], one[4 * 80 * 48], all[4 * 80 * 48], one_uv[80 * 24], all_uv[80 * 24];
+	const struct direct_picture wide = { many, many + 80 * 48, 80, 80, 80, 48 };
+	const struct direct_turn upright = { 0, 0, 80, 48, 0, false, false, false, true };
+	int wrong = 0;
+
+	for (size_t i = 0; i < sizeof(many); i++) {
+		many[i] = (uint8_t)(i * i * 31 + i * 7 + (i >> 5) * 91);
+	}
+	direct_scale(&wide, 1, all, 80, all_uv, 80, 80, 48, 0, 48, false, true);
+	for (uint32_t i = 0; i < 80; i += 10) {
+		/* (ten columns: too few for sixteen at once) */
+		const struct direct_picture part = { many + i, many + 80 * 48 + i, 80, 80, 10, 48 };
+
+		direct_scale(&part, 1, one + i, 80, one_uv + i, 80, 10, 48, 0, 48, false, true);
+	}
+	CHECK(memcmp(all, one, 80 * 48) == 0 && memcmp(all_uv, one_uv, 80 * 24) == 0, "709's weights, many pixels at once");
+	CHECK(direct_turned(&wide, &upright, all, 4 * 80, NULL, 0, 80, 48), "a whole picture as BGRA");
+	for (uint32_t i = 0; i < 80 * 48; i++) {
+		int l = many[i], cb = many[80 * 48 + i / 80 / 2 * 80 + (i % 80 & ~1u)] - 128, cr = many[80 * 48 + i / 80 / 2 * 80 + (i % 80 | 1)] - 128;
+
+		wrong += all[4 * i] != direct_clamp(l + ((cb * 475) >> 8)) || all[4 * i + 2] != direct_clamp(l + ((cr * 403) >> 8)) ||
+		    all[4 * i + 1] != direct_clamp(l - ((cb * 48 + cr * 120) >> 8)) || all[4 * i + 3] != 255;
+	}
+	CHECK(wrong == 0, "BGRA, four pixels at once: %d wrong", wrong);
 	struct direct_place at;
 
 	CHECK(direct_place(1654, 1240, 828, 1792, 0.46, 90, &at) && at.canvas_width == 1792 && at.canvas_height == 828 &&

@@ -61,6 +61,31 @@ direct_clamp(int v)
 	return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v;
 }
 
+/*
+ * Sixteen bytes at once. An emulated processor pays for each access to memory and hardly for what is done between two: a
+ * picture taken byte by byte cost several times as much.
+ */
+typedef uint8_t direct_bytes __attribute__((vector_size(16)));
+
+static inline direct_bytes
+direct_load(const void *from)
+{
+	direct_bytes v;
+
+	memcpy(&v, from, sizeof(v));
+	return v;
+}
+
+/* V + MORE - LESS in each byte, held at 255 and at 0: right where one of the two is 0 */
+static inline direct_bytes
+direct_shift(direct_bytes v, direct_bytes more, direct_bytes less)
+{
+	direct_bytes sum = v + more;
+
+	sum |= (direct_bytes)(sum < v);
+	return (sum - less) & (direct_bytes)(sum >= less);
+}
+
 /* a picture in memory, NV12 of the full range */
 struct direct_picture {
 	const uint8_t *y, *uv;
@@ -83,6 +108,7 @@ direct_scale(const struct direct_picture *f, double zoom, uint8_t *y, size_t y_s
 	double wide = f->width, high = f->height;
 	uint32_t column[DIRECT_MOST];
 	int16_t lighter[DIRECT_MOST / 2 + 1];   /* TO_709: what each pair of pixels' Y gets */
+	uint8_t more[DIRECT_MOST + 2], less[DIRECT_MOST + 2];   /* the same for each pixel, what is added and what is taken */
 	uint8_t luma[256], chroma[256];
 
 	if (width == 0 || height == 0 || width > DIRECT_MOST || height > DIRECT_MOST) {
@@ -103,7 +129,9 @@ direct_scale(const struct direct_picture *f, double zoom, uint8_t *y, size_t y_s
 		luma[i] = video_range ? (uint8_t)(16 + (i * 219 + 127) / 255) : (uint8_t)i;
 		chroma[i] = video_range ? (uint8_t)(16 + (i * 224 + 127) / 255) : (uint8_t)i;
 	}
-	bool as_it_is = !video_range && !to_709 && uv != NULL && width == f->width && height == f->height && zoom == 1;
+	/* (one pixel of the frame for each of the picture's, side by side, from an even one on) */
+	const bool in_a_row = x.step == 65536 && column[0] % 2 == 0 && column[width - 1] == column[0] + width - 1;
+	const bool as_it_is = !video_range && !to_709 && in_a_row;
 
 	for (uint32_t r = first; r < end && r < height; r++) {
 		uint32_t line = direct_at(&rows, r);
@@ -125,15 +153,26 @@ direct_scale(const struct direct_picture *f, double zoom, uint8_t *y, size_t y_s
 			for (uint32_t i = 0; i < width; i += 2) {
 				int cb = sc[column[i] & ~1u] - 128, cr = sc[column[i] | 1u] - 128;
 
-				lighter[i / 2] = (int16_t)((-7746 * cb - 13939 * cr + 32768) >> 16);
+				int l = (-7746 * cb - 13939 * cr + 32768) >> 16;
+
+				lighter[i / 2] = (int16_t)l;
+				more[i] = more[i + 1] = (uint8_t)(l > 0 ? l : 0);
+				less[i] = less[i + 1] = (uint8_t)(l < 0 ? -l : 0);
 			}
 		}
 		if (as_it_is) {
-			memcpy(out, sy, width);
+			memcpy(out, sy + column[0], width);
 		} else if (r > first && direct_at(&rows, r - 1) == line) {
 			memcpy(out, out - y_stride, width);
 		} else if (to_709) {
-			for (uint32_t i = 0; i < width; i++) {
+			uint32_t i = 0;
+
+			for (; in_a_row && !video_range && i + 16 <= width; i += 16) {
+				direct_bytes v = direct_shift(direct_load(sy + column[0] + i), direct_load(more + i), direct_load(less + i));
+
+				memcpy(out + i, &v, sizeof(v));
+			}
+			for (; i < width; i++) {
 				out[i] = luma[direct_clamp(sy[column[i]] + lighter[i / 2])];
 			}
 		} else if (!video_range) {
@@ -149,6 +188,10 @@ direct_scale(const struct direct_picture *f, double zoom, uint8_t *y, size_t y_s
 			out = uv + r / 2 * uv_stride;
 			if (r >= first + 2 && direct_at(&rows, r - 2) / 2 == line / 2) {
 				memcpy(out, out - uv_stride, (width + 1) & ~1u);
+				continue;
+			}
+			if (as_it_is && width % 2 == 0) {
+				memcpy(out, sc + column[0], width);
 				continue;
 			}
 			for (uint32_t i = 0; to_709 && i < width; i += 2) {
@@ -205,6 +248,8 @@ direct_turned(const struct direct_picture *f, const struct direct_turn *t, uint8
 	/* where a pixel is in the source: what its column adds and what its row adds, for the luma and for the colours */
 	uint32_t across[DIRECT_MOST], across_uv[DIRECT_MOST / 2 + 1];
 	int16_t red[DIRECT_MOST / 2 + 1], green[DIRECT_MOST / 2 + 1], blue[DIRECT_MOST / 2 + 1];
+	/* the same as bytes, each pair of pixels' blue, green, red and alpha twice: what is added and what is taken */
+	uint64_t more[DIRECT_MOST / 2 + 1], less[DIRECT_MOST / 2 + 1];
 	int light[256];
 
 	if ((!side && t->degrees != 0 && t->degrees != 180) || width == 0 || height == 0 || width > DIRECT_MOST ||
@@ -256,9 +301,28 @@ direct_turned(const struct direct_picture *f, const struct direct_turn *t, uint8
 				red[i] = (int16_t)((cr * w[0]) >> 8);
 				green[i] = (int16_t)(-((cb * w[1] + cr * w[2]) >> 8));
 				blue[i] = (int16_t)((cb * w[3]) >> 8);
+				if (!t->video_range) {
+					uint32_t up = 255u << 24, down = 0;
+
+					up |= (uint32_t)(blue[i] > 0 ? blue[i] : 0) | (uint32_t)(green[i] > 0 ? green[i] : 0) << 8 |
+					    (uint32_t)(red[i] > 0 ? red[i] : 0) << 16;
+					down |= (uint32_t)(blue[i] < 0 ? -blue[i] : 0) | (uint32_t)(green[i] < 0 ? -green[i] : 0) << 8 |
+					    (uint32_t)(red[i] < 0 ? -red[i] : 0) << 16;
+					more[i] = up * 0x100000001ull;
+					less[i] = down * 0x100000001ull;
+				}
 			}
 		}
-		for (uint32_t i = 0; i < width; i++) {
+		uint32_t i = 0;
+
+		for (; !t->video_range && i + 4 <= width; i += 4) {
+			uint32_t four[4] = { sy[across[i]] * 0x01010101u, sy[across[i + 1]] * 0x01010101u, sy[across[i + 2]] * 0x01010101u,
+				sy[across[i + 3]] * 0x01010101u };
+			direct_bytes v = direct_shift(direct_load(four), direct_load(more + i / 2), direct_load(less + i / 2));
+
+			memcpy(out + 4 * i, &v, sizeof(v));
+		}
+		for (; i < width; i++) {
 			int l = light[sy[across[i]]];
 
 			out[4 * i] = direct_clamp(l + blue[i / 2]);
