@@ -5,6 +5,8 @@ usage: touch.py STEP...
   tap X Y                     a short touch
   hold X Y MS                 touch and stay
   swipe X0 Y0 X1 Y1 [MS [STAY]]  drag in MS milliseconds (default 300), and stay there for STAY before lifting
+  pinch X0 Y0 X1 Y1 [MS [STAY]]  the same with two fingers: the second is always opposite to the first, as far from the
+                              middle of the screen. Away from the middle zooms in, towards it out, round it turns
   key NAME [MS]               press a button: lock, home, volup, voldown; fivefingers = five fingers on the
                               screen for MS (held 1500 ms they end the run)
   stacks PROCESS              have the kernel print where the threads of that process are (the
@@ -66,6 +68,9 @@ class Qmp:
     def events(self, *events):
         self.command('input-send-event', events=list(events))
 
+    def second_finger(self, on):
+        self.events({'type': 'btn', 'data': {'button': 'side', 'down': on}})
+
     def pointer(self, x, y, down=None):
         events = [{'type': 'abs', 'data': {'axis': 'x', 'value': round(x * 0x7fff)}},
                   {'type': 'abs', 'data': {'axis': 'y', 'value': round(y * 0x7fff)}}]
@@ -93,13 +98,15 @@ def main():
             qmp.pointer(x, y, True)
             time.sleep(ms / 1000)
             qmp.pointer(x, y, False)
-        elif step == 'swipe':
+        elif step in ('swipe', 'pinch'):
             x0, y0, x1, y1 = (float(args.pop(0)) for _ in range(4))
             ms = float(args.pop(0)) if args and args[0][0].isdigit() else 300
             stay = float(args.pop(0)) if args and args[0][0].isdigit() else 16
             # as often as a phone's own screen says it, on time: fewer, and a refresh of the screen has nothing new
             steps = max(2, int(ms / 8))
             qmp.pointer(x0, y0)
+            if step == 'pinch':
+                qmp.second_finger(True)
             qmp.pointer(x0, y0, True)
             start = time.monotonic()
             for i in range(1, steps + 1):
@@ -107,6 +114,8 @@ def main():
                 qmp.pointer(x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps)
             time.sleep(stay / 1000)
             qmp.pointer(x1, y1, False)
+            if step == 'pinch':
+                qmp.second_finger(False)
         elif step == 'stacks':
             # F12, the name, Enter: the kernel's virtio keyboard driver takes it as a command
             special = {'.': 'dot', '-': 'minus', '_': 'minus', ' ': 'spc'}

@@ -7,6 +7,9 @@
  * (-global virtio-mmio.force-legacy=false). Only with boot-arg virtio_input=1: the bus address
  * is QEMU's and means nothing on the phone.
  *
+ * The pointer's fifth button ("side") stands for a second finger, as far from the middle of the screen as the first and
+ * on the other side of it: held with the first button it pinches and turns.
+ *
  * No interrupt is used; the event queues are looked at 125 times a second.
  *
  * The keyboard is also a way to tell the kernel something from the host while the system runs:
@@ -69,6 +72,7 @@ struct input_event {
 #define ABS_Y                   1
 #define ABS_RANGE               0x7fff          /* QEMU's tablet: 0..0x7fff across the screen */
 #define BTN_LEFT                0x110
+#define BTN_SIDE                0x113
 #define BTN_TOUCH               0x14a
 
 struct input_device {
@@ -80,6 +84,7 @@ struct input_device {
 	/* the pointer */
 	uint32_t                x, y;
 	bool                    pressed, touching, moved;
+	bool                    two, second;    /* a second finger is wanted; and is on the screen */
 	bool                    move_waits;     /* a move has not been passed on yet */
 	uint64_t                next_move;      /* when the next one may be */
 };
@@ -228,10 +233,21 @@ button_for_key(uint16_t key)
 	return 0;
 }
 
+/* the second finger, opposite to the first */
+static void
+post_second(struct input_device *d, uint32_t what)
+{
+	hakios_touch_post(what, 1, 65535 - d->x, 65535 - d->y);
+	d->second = what != HAKIOS_TOUCH_UP;
+}
+
 static void
 send_move(struct input_device *d)
 {
 	hakios_touch_post(HAKIOS_TOUCH_MOVE, 0, d->x, d->y);
+	if (d->second) {
+		post_second(d, HAKIOS_TOUCH_MOVE);
+	}
 	d->move_waits = false;
 	clock_interval_to_deadline(MOVE_INTERVAL_MS, NSEC_PER_MSEC, &d->next_move);
 }
@@ -254,6 +270,8 @@ input_event(struct input_device *d, const struct input_event *e)
 	case EV_KEY:
 		if (e->code == BTN_LEFT || e->code == BTN_TOUCH) {
 			d->pressed = e->value != 0;
+		} else if (e->code == BTN_SIDE) {
+			d->two = e->value != 0;
 		} else if (command_key(e->code, e->value)) {
 			break;
 		} else if (e->code == KEY_F11 && e->value < 2) {
@@ -275,6 +293,9 @@ input_event(struct input_device *d, const struct input_event *e)
 				send_move(d);
 			}
 			hakios_touch_post(HAKIOS_TOUCH_UP, 0, d->x, d->y);
+		}
+		if (d->second != (d->pressed && d->two)) {
+			post_second(d, d->second ? HAKIOS_TOUCH_UP : HAKIOS_TOUCH_DOWN);
 		}
 		d->touching = d->pressed;
 		d->moved = false;
