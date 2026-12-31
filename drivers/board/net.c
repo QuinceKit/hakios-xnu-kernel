@@ -34,7 +34,9 @@
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
+#include "board.h"
 #include "dns_refuse.h"
+#include "host_refuse.h"
 
 extern void HakiosWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/BoardWLAN.cpp */
 
@@ -79,6 +81,10 @@ static uint32_t net_trace, net_names;
 /* Boot-arg net_refuse=NAME,NAME: host names (small letters) that are not to be reached: a DNS question for one is answered
  * here, "no such name", and is not sent. */
 static char net_refuse[256];
+
+/* Boot-arg host_ports=PORT,PORT or host_ports=all: the ports of the computer an emulator runs on that its apps may reach, by
+ * QEMU's address for it, 10.0.2.2 (fec0::2); without it none. A new connection, a datagram or a ping is then refused here. */
+static struct host_ports host_ports = { .all = true };  /* (a phone's 10.0.2.2 is somebody's network: left alone) */
 
 static void
 trace_frame(const char *way, const uint8_t *frame, size_t length, size_t whole)
@@ -162,6 +168,33 @@ refuse_name(struct net_if *n, mbuf_t packet, size_t length)
 	return true;
 }
 
+/* Answer what goes to the computer the emulator runs on instead of sending it, but for what host_ports= opens. */
+static bool
+refuse_host(struct net_if *n, mbuf_t packet, size_t length)
+{
+	uint8_t frame[HOST_REFUSE_LOOK], answer[HOST_REFUSAL_MAX];
+	static unsigned said;
+
+	if (host_ports.all) {
+		return false;
+	}
+	length = length < sizeof(frame) ? length : sizeof(frame);
+	if (mbuf_copydata(packet, 0, length, frame) != 0) {
+		return true;                    /* (not to be judged: not sent) */
+	}
+	if (!host_refused(frame, length, &host_ports)) {
+		return false;
+	}
+	if (said++ == 0) {
+		printf("net: something for the computer this runs on was refused (host_ports=PORT opens a port of it)\n");
+	}
+	length = host_refusal(frame, length, answer);
+	if (length != 0) {
+		hakios_net_input_unit((unsigned)(n - net_ifs), answer, length);
+	}
+	return true;
+}
+
 /* The stack has a frame to send (a chain of mbufs that starts with the Ethernet header). */
 static errno_t
 net_output(ifnet_t ifp, mbuf_t packet)
@@ -173,7 +206,7 @@ net_output(ifnet_t ifp, mbuf_t packet)
 	if (length <= HAKIOS_NET_FRAME_MAX && n->up) {
 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
 		trace_packet(packet, length);
-		sent = refuse_name(n, packet, length);
+		sent = refuse_name(n, packet, length) || refuse_host(n, packet, length);
 		if (!sent) {
 			lck_mtx_lock(&n->tx_lock);
 			sent = n->link->transmit(packet, length);
@@ -463,5 +496,13 @@ hakios_net_init(void)
 	PE_parse_boot_argn("net_trace", &net_trace, sizeof(net_trace));
 	PE_parse_boot_argn("net_names", &net_names, sizeof(net_names));
 	PE_parse_boot_arg_str("net_refuse", net_refuse, sizeof(net_refuse));
+	if (hakios_board_has(HAKIOS_HAS_VIRTIO)) {      /* (an emulator) */
+		char ports[256] = "";
+
+		PE_parse_boot_arg_str("host_ports", ports, sizeof(ports));
+		if (!host_ports_read(ports, &host_ports)) {
+			printf("net: host_ports=%s is not understood (PORT,PORT, %u at most, or all): no port is opened\n", ports, HOST_PORTS_MAX);
+		}
+	}
 	hakios_virtio_net_init();
 }

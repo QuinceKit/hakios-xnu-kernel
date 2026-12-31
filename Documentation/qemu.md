@@ -36,7 +36,7 @@ is, as `./bench` does on a phone (`BENCH_IDENTITY`), for a loader built without 
 | --- | --- |
 | Processors | `--cpus N`, started through PSCI: all of them join. |
 | Console | The PL011 serial port, and the screen (ramfb) when a picture is asked for (`console_screen=1`). |
-| Network | A virtio network card (`en0`) behind QEMU's own network: 10.0.2.15, the gateway 10.0.2.2. `net_refuse=NAME,NAME` names hosts that DNS is not to find (`drivers/board/dns_refuse.h`). |
+| Network | A virtio network card (`en0`) behind QEMU's own network: 10.0.2.15, the gateway 10.0.2.2. `net_refuse=NAME,NAME` names hosts that DNS is not to find (`drivers/board/dns_refuse.h`). What listens only on this computer (10.0.2.2, fec0::2) is refused, unless `host_ports=PORT,PORT` or `host_ports=all` opens it (`drivers/board/host_refuse.h`). |
 | Keyboard, tablet | virtio input devices, which the kernel's input path takes. |
 | Sound | A virtio sound device (`--audio`): `/dev/hakios-audio`, 48 kHz, two channels of 16 bits. |
 | Disks | The root from the payload's RAM disk (`/dev/md0`); a second image on the virtio block device (`/dev/rvblk0`). |
@@ -101,7 +101,7 @@ The commands, by what of the kernel they try (one file of `tools/qemu-init/` eac
 | `ping ADDRESS` | ICMP echo on a datagram socket, through the virtio network driver. |
 | `serve [COUNT]` | A page over HTTP on port 80: the kernel's TCP from listen to close. `GET /bytes/N` gets N bytes made up as they go (byte i is i * 7 mod 251), for TCP to send a lot. |
 | `echo-udp PORT [COUNT]` | Datagrams on a UDP port sent back to whoever sent them (a process in the background, for `udp 127.0.0.1 PORT` over the loopback). |
-| `get ADDRESS PORT [PATH]`, `udp ADDRESS PORT WORDS...` | A page asked for over HTTP (TCP's connect, as a client): its size, the time it took and its FNV-1a hash, and the page itself if it is short; a datagram sent and its answer read. 10.0.2.2 is this computer. |
+| `get ADDRESS PORT [PATH]`, `udp ADDRESS PORT WORDS...` | A page asked for over HTTP (TCP's connect, as a client): its size, the time it took and its FNV-1a hash, and the page itself if it is short; a datagram sent and its answer read. 10.0.2.2 is this computer, with `host_ports=`. |
 | **Processes** (`processes.c`; between them: `ipc.c`; threads: `threads.c`) | |
 | `ps` | The processes (proc_info). |
 | `id` | This process's user and group, real and effective (a set-user-ID program's effective user is its file's owner). |
