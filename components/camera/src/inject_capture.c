@@ -366,10 +366,12 @@ no_stabilization(__unused id self, __unused SEL selector)
 
 typedef BOOL (*start_fn)(id, SEL, id *);
 static start_fn original_audio_start;
+static void sounds_forgotten(void);
 
 static BOOL
 audio_source_start(id self, SEL selector, id *error)
 {
+	sounds_forgotten();
 	BOOL started = original_audio_start(self, selector, error);
 	id made = error != NULL ? *error : NULL;
 	static bool said;
@@ -509,16 +511,159 @@ gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id inpu
 	}
 }
 
-/* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
 typedef void (*emit_fn)(id, SEL, void *);
 static emit_fn original_emit;
 
+/*
+ * The microphone's sound leaves its node in pieces of 1024 samples, 43 a second, and each costs the same however long it
+ * is: a message to the application, and from there one to the encoder and back. Emulated that is 13 ms in the
+ * application, on the queue that also takes the camera's pictures (Flutter's camera has one for both), and videos had 5 to
+ * 9 pictures a second; with this 27 to 30. So SOUND_PIECES of them are made one, 93 ms long.
+ */
+#define SOUND_PIECES    4
+
+static struct sound {
+	id              output;                 /* (compared only) */
+	unsigned        count;
+	CMSampleBufferRef piece[SOUND_PIECES];
+} sounds[4];                                    /* a node has up to three outputs, one for each way it listens */
+static pthread_mutex_t sound_lock = PTHREAD_MUTEX_INITIALIZER;
+static Class sound_class;                       /* BWAudioSourceNode */
+extern bool hakios_camera_gives_pictures;       /* camera_device.c: the frames are the virtual camera's: this is emulated */
+
+/* The pieces as one with the first one's time, or NULL */
+static CMSampleBufferRef
+joined(const struct sound *s)
+{
+	CMBlockBufferRef all = NULL;
+	CMSampleBufferRef made = NULL;
+	CMSampleTimingInfo when;
+	CMItemCount samples = 0;
+	size_t bytes = 0, at = 0;
+	const size_t size = CMSampleBufferGetSampleSize(s->piece[0], 0);
+	char *to;
+
+	for (unsigned i = 0; i < s->count; i++) {
+		samples += CMSampleBufferGetNumSamples(s->piece[i]);
+		bytes += CMBlockBufferGetDataLength(CMSampleBufferGetDataBuffer(s->piece[i]));
+	}
+	if (size == 0 || (size_t)samples * size != bytes || CMSampleBufferGetSampleTimingInfo(s->piece[0], 0, &when) != 0 ||
+	    CMBlockBufferCreateWithMemoryBlock(NULL, NULL, bytes, NULL, NULL, 0, bytes, kCMBlockBufferAssureMemoryNowFlag, &all) != 0) {
+		return NULL;
+	}
+	if (CMBlockBufferGetDataPointer(all, 0, NULL, NULL, &to) == 0) {
+		for (unsigned i = 0; i < s->count; i++) {
+			CMBlockBufferRef one = CMSampleBufferGetDataBuffer(s->piece[i]);
+			const size_t n = CMBlockBufferGetDataLength(one);
+
+			if (CMBlockBufferCopyDataBytes(one, 0, n, to + at) != 0) {
+				break;
+			}
+			at += n;
+		}
+		if (at == bytes && CMSampleBufferCreate(NULL, all, true, NULL, NULL, CMSampleBufferGetFormatDescription(s->piece[0]),
+		    samples, 1, &when, 1, &size, &made) != 0) {
+			made = NULL;
+		}
+	}
+	CFRelease(all);
+	return made;
+}
+
+/* What waits is handed on, as one if that can be, or (a session's that has ended) forgotten */
+static void
+sound_out(struct sound *s, SEL selector, bool forget)
+{
+	CMSampleBufferRef one = !forget && s->count > 1 ? joined(s) : NULL;
+
+	if (one != NULL) {
+		original_emit(s->output, selector, one);
+		CFRelease(one);
+	}
+	for (unsigned i = 0; i < s->count; i++) {
+		if (one == NULL && !forget) {
+			original_emit(s->output, selector, s->piece[i]);
+		}
+		CFRelease(s->piece[i]);
+	}
+	s->count = 0;
+}
+
+/* Is it plain sound, in one buffer, and does it begin where LAST (if any) ends? */
+static bool
+sound_follows(CMSampleBufferRef piece, CMSampleBufferRef last)
+{
+	CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(piece);
+	const AudioStreamBasicDescription *is;
+	double gap;
+
+	if (format == NULL || CMFormatDescriptionGetMediaType(format) != kCMMediaType_Audio || CMSampleBufferGetDataBuffer(piece) == NULL) {
+		return false;
+	}
+	is = CMAudioFormatDescriptionGetStreamBasicDescription(format);
+	if (is == NULL || is->mFormatID != kAudioFormatLinearPCM ||
+	    ((is->mFormatFlags & kAudioFormatFlagIsNonInterleaved) && is->mChannelsPerFrame > 1)) {
+		return false;
+	}
+	if (last == NULL) {
+		return true;
+	}
+	gap = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(piece)) -
+	    CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(last)) - CMTimeGetSeconds(CMSampleBufferGetDuration(last));
+	return gap > -0.001 && gap < 0.001 && CFEqual(format, CMSampleBufferGetFormatDescription(last));
+}
+
+static void
+sound_piece(id output, SEL selector, CMSampleBufferRef piece)
+{
+	struct sound *s = NULL;
+
+	pthread_mutex_lock(&sound_lock);
+	for (unsigned i = 0; i < sizeof(sounds) / sizeof(sounds[0]) && s == NULL; i++) {
+		s = sounds[i].count > 0 && sounds[i].output == output ? &sounds[i] : NULL;
+	}
+	if (s != NULL && !sound_follows(piece, s->piece[s->count - 1])) {
+		sound_out(s, selector, false);
+	}
+	for (unsigned i = 0; i < sizeof(sounds) / sizeof(sounds[0]) && s == NULL; i++) {
+		s = sounds[i].count == 0 ? &sounds[i] : NULL;
+	}
+	if (s == NULL || !sound_follows(piece, NULL)) {
+		original_emit(output, selector, piece);
+	} else {
+		s->output = output;
+		s->piece[s->count++] = (CMSampleBufferRef)CFRetain(piece);
+		if (s->count == SOUND_PIECES) {
+			sound_out(s, selector, false);
+		}
+	}
+	pthread_mutex_unlock(&sound_lock);
+}
+
+/* (of a session that has ended) */
+static void
+sounds_forgotten(void)
+{
+	pthread_mutex_lock(&sound_lock);
+	for (unsigned i = 0; i < sizeof(sounds) / sizeof(sounds[0]); i++) {
+		sound_out(&sounds[i], NULL, true);
+	}
+	pthread_mutex_unlock(&sound_lock);
+}
+
+/* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
 static void
 emit_sample_buffer(id self, SEL selector, void *sample_buffer)
 {
-	if (sample_buffer != NULL) {
-		original_emit(self, selector, sample_buffer);
+	if (sample_buffer == NULL) {
+		return;
 	}
+	if (hakios_camera_gives_pictures && sound_class != NULL &&
+	    object_getClass(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"))) == sound_class) {
+		sound_piece(self, selector, (CMSampleBufferRef)sample_buffer);
+		return;
+	}
+	original_emit(self, selector, sample_buffer);
 }
 
 /* The portrait filters' prewarming: nobody takes a portrait here */
@@ -587,6 +732,7 @@ camera_init(void)
 	replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)stitcher_render, NULL);
 	if (replace("BWNodeOutput", "emitSampleBuffer:", "v@:^{}", (IMP)emit_sample_buffer, &was)) {
 		original_emit = (emit_fn)was;
+		sound_class = objc_getClass("BWAudioSourceNode");
 	}
 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
 	    (IMP)no_prewarm, NULL);
@@ -683,7 +829,6 @@ stitcher_set_flip_y(id self, SEL sel, BOOL flip)
  * egg). Here the virtual camera's picture is scaled to the screen's width and put where the graph told the stitcher the
  * picture's middle is; the rest is black. The Preview Scaler then only turns the buffer.
  */
-extern bool hakios_camera_gives_pictures;               /* camera_device.c: the frames are the virtual camera's */
 static pthread_mutex_t place_lock = PTHREAD_MUTEX_INITIALIZER;
 static CVPixelBufferPoolRef place_pool;
 static struct direct_place place_of_pool;
