@@ -985,6 +985,7 @@ struct render_job {
 	CVPixelBufferRef pb;
 	uint32_t format, width, height, pieces;
 	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12) */
+	bool hd;                        /* the weights of ITU-R 709, not 601 (see deliver()) */
 	volatile uint32_t done;         /* pieces finished (see the wait after dispatch_apply_f) */
 	volatile uint64_t busy;         /* the pieces' time, summed (against the job's own: how many cores it had) */
 	volatile uint64_t cpu_ns;       /* ...and the processor time they had (the rest of `busy' was waiting for a core) */
@@ -1007,7 +1008,7 @@ render_piece(void *context, size_t i)
 		direct_render(j->f, j->raw, j->isp->zoom, bgra ? CVPixelBufferGetBaseAddress(j->pb) : CVPixelBufferGetBaseAddressOfPlane(j->pb, 0),
 		    bgra ? CVPixelBufferGetBytesPerRow(j->pb) : CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
 		    bgra ? NULL : CVPixelBufferGetBaseAddressOfPlane(j->pb, 1), bgra ? 0 : CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1),
-		    j->width, j->height, first, end, j->format == PF_420V);
+		    j->width, j->height, first, end, j->format == PF_420V, j->hd);
 	} else if (j->format == PF_BGRA) {
 		isp_render_bgra(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddress(j->pb), CVPixelBufferGetBytesPerRow(j->pb), j->width,
 		    j->height, first, end);
@@ -1216,6 +1217,13 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	}
 
 	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
+
+	/*
+	 * A video's pictures, 16:9, have ITU-R 709's weights on an iPhone. The capture graph counts on it: it scales them to
+	 * the recording's size and calls them 709's whatever their attachments say, and its yellow and green were off. (Only
+	 * the frames of a computer's camera are made so here; a sensor's have not been.)
+	 */
+	job.hd = f->format == HAKIOS_CAMERA_FORMAT_NV12 && !job.still && pf != PF_BGRA && abs((int)(width * 9) - (int)(height * 16)) <= 32;
 	uint64_t began = mach_absolute_time();
 
 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(qos, 0), &job, render_piece);
@@ -1252,7 +1260,8 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		    (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6);
 	}
 	CVPixelBufferUnlockBaseAddress(pb, 0);
-	CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
+	CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, job.hd ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 :
+	    kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
 	CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 	CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
 	    kCVAttachmentMode_ShouldPropagate);

@@ -135,10 +135,12 @@ static struct cf cv_keys[6] = {
 	CF_CONSTANT(T_STRING, .string = "ITU_R_601_4"), CF_CONSTANT(T_STRING, .string = "ITU_R_709_2 (transfer)"),
 };
 #define kCVImageBufferColorPrimariesKey                 ((CFStringRef)&cv_keys[0])
+static struct cf matrix_709 = CF_CONSTANT(T_STRING, .string = "ITU_R_709_2");
 #define kCVImageBufferYCbCrMatrixKey                    ((CFStringRef)&cv_keys[1])
 #define kCVImageBufferTransferFunctionKey               ((CFStringRef)&cv_keys[2])
 #define kCVImageBufferColorPrimaries_ITU_R_709_2        ((CFStringRef)&cv_keys[3])
 #define kCVImageBufferYCbCrMatrix_ITU_R_601_4           ((CFStringRef)&cv_keys[4])
+#define kCVImageBufferYCbCrMatrix_ITU_R_709_2           ((CFStringRef)&matrix_709)
 #define kCVImageBufferTransferFunction_ITU_R_709_2      ((CFStringRef)&cv_keys[5])
 
 static struct cf *
@@ -1233,20 +1235,32 @@ scenario_direct_render(void)
 	CHECK(direct_readable(&f) && direct_frame_bytes(&f) == sizeof(raw), "its shape");
 	/* 128x36 is wider than the frame: its rows 15 to 32 */
 	for (uint32_t p = 0; p < 36; p += 12) {
-		direct_render(&f, raw, 1, y, 128, uv, 128, 128, 36, p, p + 12, false);
+		direct_render(&f, raw, 1, y, 128, uv, 128, 128, 36, p, p + 12, false, false);
 	}
 	CHECK(y[0] == 15 * 4 && y[35 * 128] == 32 * 4 && y[127] == 15 * 4 && uv[127] == 128, "cropped: %u to %u", y[0], y[35 * 128]);
 	/* twice as near: rows 12 to 35 */
-	direct_render(&f, raw, 2, y, 64, uv, 64, 64, 48, 0, 48, false);
+	direct_render(&f, raw, 2, y, 64, uv, 64, 64, 48, 0, 48, false, false);
 	CHECK(y[0] == 12 * 4 && y[47 * 64] == 35 * 4, "zoomed: %u to %u", y[0], y[47 * 64]);
-	direct_render(&f, raw, NAN, y, 64, uv, 64, 64, 48, 0, 48, false);
+	direct_render(&f, raw, NAN, y, 64, uv, 64, 64, 48, 0, 48, false, false);
 	CHECK(y[0] == 0 && y[47 * 64] == 47 * 4, "no zoom that is no number: %u to %u", y[0], y[47 * 64]);
-	direct_render(&f, raw, 1, y, 64, uv, 64, 64, 48, 0, 48, true);
+	direct_render(&f, raw, 1, y, 64, uv, 64, 64, 48, 0, 48, true, false);
 	CHECK(y[0] == 16 && uv[0] == 128, "the video range: %u, %u", y[0], uv[0]);
 	memset(raw, 100, S * H);
-	direct_render(&f, raw, 1, y, 4 * 200, NULL, 0, 200, 200, 0, 200, false);
+	direct_render(&f, raw, 1, y, 4 * 200, NULL, 0, 200, 200, 0, 200, false, false);
 	CHECK(y[0] == 100 && y[1] == 100 && y[2] == 100 && y[3] == 255 && y[4 * 199 + 2] == 100, "BGRA grey: %u %u %u %u", y[0], y[1],
 	    y[2], y[3]);
+	/* ITU-R 709's weights: yellow, of 235, 235 and 12 (601: 210, 17, 146), and grey, which stays */
+	memset(raw, 210, S * H);
+	for (int i = 0; i < S * H / 2; i++) {
+		raw[S * H + i] = i % 2 ? 146 : 17;
+	}
+	direct_render(&f, raw, 1, y, 64, uv, 64, 64, 48, 0, 48, true, true);
+	CHECK(abs(y[0] - 204) <= 1 && abs(y[47 * 64 + 63] - 204) <= 1 && abs(uv[0] - 30) <= 1 && abs(uv[1] - 137) <= 1,
+	    "yellow by 709: %u %u %u", y[0], uv[0], uv[1]);
+	memset(raw, 100, S * H);
+	memset(raw + S * H, 128, S * H / 2);
+	direct_render(&f, raw, 1, y, 64, uv, 64, 64, 48, 0, 48, false, true);
+	CHECK(y[0] == 100 && y[47 * 64] == 100 && uv[0] == 128 && uv[1] == 128, "grey by 709: %u %u %u", y[0], uv[0], uv[1]);
 	/* the preview: a 4:3 picture on an iPhone 11's screen, its middle above the screen's, turned either way */
 	struct direct_place at;
 

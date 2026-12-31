@@ -71,13 +71,18 @@ struct direct_picture {
 /*
  * The rows from FIRST to END (even) of a WIDTH x HEIGHT picture: the source's middle with the picture's proportions, 1/ZOOM
  * of it each way, each pixel the source's nearest. UV NULL: Y is BGRA; else NV12, of the full or the video range.
+ *
+ * The source has ITU-R 601's weights. TO_709: NV12 comes out with ITU-R 709's, as an iPhone's video has them, by the two
+ * matrices multiplied: with the colour differences around 0,
+ *      Y' = Y - 0.118188 Cb - 0.212685 Cr,  Cb' = 1.018639 Cb + 0.114618 Cr,  Cr' = 0.075049 Cb + 1.025327 Cr
  */
 static inline void
 direct_scale(const struct direct_picture *f, double zoom, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
-    uint32_t width, uint32_t height, uint32_t first, uint32_t end, bool video_range)
+    uint32_t width, uint32_t height, uint32_t first, uint32_t end, bool video_range, bool to_709)
 {
 	double wide = f->width, high = f->height;
 	uint32_t column[DIRECT_MOST];
+	int16_t lighter[DIRECT_MOST / 2 + 1];   /* TO_709: what each pair of pixels' Y gets */
 	uint8_t luma[256], chroma[256];
 
 	if (width == 0 || height == 0 || width > DIRECT_MOST || height > DIRECT_MOST) {
@@ -98,7 +103,7 @@ direct_scale(const struct direct_picture *f, double zoom, uint8_t *y, size_t y_s
 		luma[i] = video_range ? (uint8_t)(16 + (i * 219 + 127) / 255) : (uint8_t)i;
 		chroma[i] = video_range ? (uint8_t)(16 + (i * 224 + 127) / 255) : (uint8_t)i;
 	}
-	bool as_it_is = !video_range && uv != NULL && width == f->width && height == f->height && zoom == 1;
+	bool as_it_is = !video_range && !to_709 && uv != NULL && width == f->width && height == f->height && zoom == 1;
 
 	for (uint32_t r = first; r < end && r < height; r++) {
 		uint32_t line = direct_at(&rows, r);
@@ -116,10 +121,21 @@ direct_scale(const struct direct_picture *f, double zoom, uint8_t *y, size_t y_s
 			}
 			continue;
 		}
+		if (to_709 && (r == first || direct_at(&rows, r - 1) / 2 != line / 2)) {
+			for (uint32_t i = 0; i < width; i += 2) {
+				int cb = sc[column[i] & ~1u] - 128, cr = sc[column[i] | 1u] - 128;
+
+				lighter[i / 2] = (int16_t)((-7746 * cb - 13939 * cr + 32768) >> 16);
+			}
+		}
 		if (as_it_is) {
 			memcpy(out, sy, width);
 		} else if (r > first && direct_at(&rows, r - 1) == line) {
 			memcpy(out, out - y_stride, width);
+		} else if (to_709) {
+			for (uint32_t i = 0; i < width; i++) {
+				out[i] = luma[direct_clamp(sy[column[i]] + lighter[i / 2])];
+			}
 		} else {
 			for (uint32_t i = 0; i < width; i++) {
 				out[i] = luma[sy[column[i]]];
@@ -127,7 +143,13 @@ direct_scale(const struct direct_picture *f, double zoom, uint8_t *y, size_t y_s
 		}
 		if (r % 2 == 0) {
 			out = uv + r / 2 * uv_stride;
-			for (uint32_t i = 0; i < width; i += 2) {
+			for (uint32_t i = 0; to_709 && i < width; i += 2) {
+				int cb = sc[column[i] & ~1u] - 128, cr = sc[column[i] | 1u] - 128;
+
+				out[i] = chroma[direct_clamp(128 + ((66758 * cb + 7512 * cr + 32768) >> 16))];
+				out[i + 1] = chroma[direct_clamp(128 + ((4918 * cb + 67196 * cr + 32768) >> 16))];
+			}
+			for (uint32_t i = 0; !to_709 && i < width; i += 2) {
 				out[i] = chroma[sc[column[i] & ~1u]];
 				out[i + 1] = chroma[sc[column[i] | 1u]];
 			}
@@ -138,11 +160,11 @@ direct_scale(const struct direct_picture *f, double zoom, uint8_t *y, size_t y_s
 /* direct_scale() of a frame of the kernel's */
 static inline void
 direct_render(const struct hakios_camera_frame *f, const uint8_t *raw, double zoom, uint8_t *y, size_t y_stride, uint8_t *uv,
-    size_t uv_stride, uint32_t width, uint32_t height, uint32_t first, uint32_t end, bool video_range)
+    size_t uv_stride, uint32_t width, uint32_t height, uint32_t first, uint32_t end, bool video_range, bool to_709)
 {
 	struct direct_picture p = { raw, raw + (size_t)f->stride * f->height, f->stride, f->stride, f->width, f->height };
 
-	direct_scale(&p, zoom, y, y_stride, uv, uv_stride, width, height, first, end, video_range);
+	direct_scale(&p, zoom, y, y_stride, uv, uv_stride, width, height, first, end, video_range, to_709);
 }
 
 /*
