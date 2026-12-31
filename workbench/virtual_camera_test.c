@@ -212,6 +212,27 @@ not_in_use_without_reads(void)
 	CHECK(take(sizeof(got.f) + BYTES) == 0 && host->in_use == 1, "in use again");
 }
 
+/* a reader busy with each frame for longer than a frame lasts is not held up as well; a quick one gets no more than there are */
+static void
+slow_reader(void)
+{
+	uint64_t began;
+
+	start(true);
+	*host = good;
+	give(1);
+	CHECK(take(sizeof(got.f) + BYTES) == 0, "a first frame");
+	usleep(FRAME_MS * 1000);
+	give(2);
+	began = now_ms();
+	CHECK(take(sizeof(got.f) + BYTES) == 0 && got.data[0] == 2 && now_ms() - began < FRAME_MS / 2, "the next at once, not after %u ms",
+	    (unsigned)(now_ms() - began));
+	give(3);
+	began = now_ms();
+	CHECK(take(sizeof(got.f) + BYTES) == 0 && got.data[0] == 3 && now_ms() - began >= FRAME_MS / 2 - 1, "too soon: after %u ms",
+	    (unsigned)(now_ms() - began));
+}
+
 static void
 commands(void)
 {
@@ -262,7 +283,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "hostile_headers", hostile_headers }, { "frames_of_the_host", frames_of_the_host },
 		{ "dark_without_a_host", dark_without_a_host }, { "host_comes_and_goes", host_comes_and_goes },
-		{ "not_in_use_without_reads", not_in_use_without_reads }, { "commands", commands },
+		{ "not_in_use_without_reads", not_in_use_without_reads }, { "slow_reader", slow_reader }, { "commands", commands },
 		{ "screen_too_large", screen_too_large }, { "only_when_asked", only_when_asked },
 		{ "not_on_a_phone", not_on_a_phone },
 	};

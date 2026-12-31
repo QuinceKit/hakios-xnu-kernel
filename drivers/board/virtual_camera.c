@@ -51,7 +51,7 @@ static thread_call_t idle_call;
 static uint32_t sensor;                 /* 0 the back camera, 1 the front one */
 static uint32_t given, beat;            /* the host's number of the frame given last, and the guest's own word */
 static bool given_any, in_use;
-static uint64_t frames, last_frame_ms;
+static uint64_t frames, last_frame_ms, given_ms; /* (last_frame_ms: the last read's beginning or its frame, for use_say) */
 static uint32_t counter;                /* the host's sequence as last seen, and when it changed */
 static uint64_t counter_ms;
 static bool counted;
@@ -213,7 +213,8 @@ vcam_read(__unused dev_t dev, struct uio *uio, __unused int flags)
 		uint64_t now = now_ms(), waited = now - began;
 
 		there = host_frame(&c);
-		if (header_only || waited >= REPEAT_MS || (there && waited >= FRAME_MS / 2 &&
+		/* (since the last frame, not since this read began: a reader busy with that one for longer waits no more) */
+		if (header_only || waited >= REPEAT_MS || (there && now - given_ms >= FRAME_MS / 2 &&
 		    (!given_any || c.sequence != given))) {
 			break;
 		}
@@ -229,7 +230,7 @@ vcam_read(__unused dev_t dev, struct uio *uio, __unused int flags)
 		given_any = there;
 		given = there ? c.sequence : 0;
 		frames++;
-		last_frame_ms = now_ms();
+		last_frame_ms = given_ms = now_ms();
 	}
 	f.width = there ? c.width : dark_width;
 	f.height = there ? c.height : dark_height;
