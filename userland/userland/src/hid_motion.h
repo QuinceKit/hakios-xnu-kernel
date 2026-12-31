@@ -161,7 +161,7 @@ motion_for_darwin(void)
  * MOTION_LOOK_MS until the kernel says no more.
  */
 static void *
-motion_thread(void *client)
+motion_run(void *client)
 {
 	static mach_timebase_info_data_t base;
 	struct motion_feed feed = { 0 };
@@ -197,6 +197,7 @@ motion_thread(void *client)
 	    HID_USAGE_ACCELEROMETER, false, &kept);
 	say("hakios: motion: service %p (page %#x, usage %#x), at most every %d ms\n", (void *)service, HID_PAGE_APPLE_VENDOR,
 	    HID_USAGE_ACCELEROMETER, MOTION_KERNEL_MS);
+	orientation_motion_settled = true;
 	if (service == NULL) {
 		return NULL;
 	}
@@ -225,6 +226,15 @@ motion_thread(void *client)
 		usleep(MOTION_LOOK_MS * 1000);
 	}
 	say("hakios: motion: the kernel no longer gives the samples (%u sent): the service falls silent\n", sent);
+	return NULL;
+}
+
+/* (whatever it came to, the orientation's service waits for the accelerometer's no longer) */
+static void *
+motion_thread(void *client)
+{
+	motion_run(client);
+	orientation_motion_settled = true;
 	return NULL;
 }
 

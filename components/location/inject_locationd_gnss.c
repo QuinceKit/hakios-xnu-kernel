@@ -73,6 +73,13 @@ hk_proc_pidpath_audittoken(audit_token_t *token, void *buffer, uint32_t buffersi
 	return (int)(sizeof(stand_in) - 1);
 }
 
+/* (3. below, for the builds its patch does not know: iOS 26.6.2's locationd dies there again and again) */
+static size_t
+hk_strlen(const char *s)
+{
+	return s != NULL ? strlen(s) : 0;
+}
+
 static bool
 hk_coregps_is_available(void)
 {
@@ -164,6 +171,10 @@ static const struct patch patches[] = {
 	{ "orientationconfig", 0x1004a7af4ULL, 10,
 	  { 0x52800068, 0xf90013e8, 0xf940c260, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401, 0x52800063 },
 	  { 0x52800063, 0xf90013e3, 0xf940c260, 0xb4000500, 0xf9400008, 0xf9405108, 0x9100b7e2, 0x9100b7e4, 0x910083e5, 0x52800401 } },
+	/* the same in iOS 26.6.2 (23G90); the fixes above are for iOS 27 alone */
+	{ "orientationconfig-23G90", 0x10040d9c8ULL, 10,
+	  { 0x52800068, 0xf90003e8, 0xf940c260, 0xf9400008, 0xf9405108, 0x910037e2, 0x910037e4, 0x910003e5, 0x52800401, 0x52800063 },
+	  { 0x52800063, 0xf90003e3, 0xf940c260, 0xb4000500, 0xf9400008, 0xf9405108, 0x910037e2, 0x910037e4, 0x910003e5, 0x52800401 } },
 };
 
 static intptr_t locationd_slide;
@@ -444,4 +455,5 @@ __attribute__((used)) static const struct { const void *replacement, *replacee; 
 	{ (const void *)hk_proc_pidpath_audittoken, (const void *)proc_pidpath_audittoken },
 	{ (const void *)hk_coregps_is_available, (const void *)$s7CoreGPS11isAvailableSbyF },
 	{ (const void *)hk_bootstrap_look_up, (const void *)bootstrap_look_up },
+	{ (const void *)hk_strlen, (const void *)strlen },
 };

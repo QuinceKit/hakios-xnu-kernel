@@ -463,6 +463,25 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  				/* secondary can only run realtime thread */
  				if (select_outcome == IDLE_NONE) {
  					select_outcome = IDLE_SMT_PAIR_REALTIME;
+diff --git a/osfmk/kern/sched_rt.c b/osfmk/kern/sched_rt.c
+--- a/osfmk/kern/sched_rt.c
++++ b/osfmk/kern/sched_rt.c
+@@ -84,6 +84,15 @@ sched_realtime_timebase_init(void)
+ 	/* smallest rt computation (50 us) */
+ 	clock_interval_to_absolutetime_interval(50, NSEC_PER_USEC, &abstime);
+ 	assert((abstime >> 32) == 0 && (uint32_t)abstime != 0);
++	/*
++	 * hakios: Darwin's own programs write this minimum as 1200 ticks, 50 us of Apple's 24 MHz timebase (the audio
++	 * server's I/O thread asks for computation = constraint = 1200). On a faster timer, QEMU's for one, 50 us are
++	 * more ticks than that, every such request was refused (KERN_INVALID_ARGUMENT) and the audio server never
++	 * started I/O (AudioQueueStart: -66681): the smaller of the two is the minimum.
++	 */
++	if (abstime > 1200) {
++		abstime = 1200;
++	}
+ 	min_rt_quantum = (uint32_t)abstime;
+ 
+ 	/* maximum rt computation (50 ms) */
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c

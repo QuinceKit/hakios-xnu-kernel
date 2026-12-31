@@ -258,6 +258,7 @@ static struct device devices[] = {
 #define MANUFACTURER            CFSTR("HakiOS")
 /* how often a device says where its clock is, in frames: also the largest I/O buffer the HAL will use */
 #define TIMESTAMP_PERIOD        16384
+#define CLOCK_DOMAIN            0x686b636c      /* 'hkcl': the devices' one clock */
 
 static AudioServerPlugInHostRef host;
 /*
@@ -591,6 +592,13 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(d->object);
 			break;
 		case kAudioDevicePropertyClockDomain:
+			/*
+			 * every device here runs on the one clock (mach_absolute_time(), get_zero_time_stamp()): the same
+			 * domain, not 0 (unknown), or the audio server's aggregate of a microphone and the speaker, made for a
+			 * recording that also plays, compensates a drift between them that is not there
+			 */
+			WORD(CLOCK_DOMAIN);
+			break;
 		case kAudioDevicePropertyLatency:
 		case kAudioDevicePropertySafetyOffset:
 		case kAudioDevicePropertyIsHidden:

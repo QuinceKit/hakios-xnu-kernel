@@ -15,6 +15,7 @@
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
@@ -460,6 +461,60 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 }
 
+/*
+ * A battery that is only said to be there, for a machine without one (QEMU): boot-arg battery_virtual=N has iOS shown
+ * N percent on a charger. hakios_battery_pretend() changes it while the system runs (board/virtio_input.c takes the
+ * command from the host). The charge does not move by itself. The numbers beside it are an iPhone 11's.
+ */
+#define VIRTUAL_FULL_UAH        3110000
+
+static thread_call_t virtual_call;
+static _Atomic uint32_t virtual_level = 100;
+static _Atomic bool virtual_plugged = true;
+
+static void
+virtual_battery_report(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	const int percent = (int)virtual_level;
+	const bool plugged = virtual_plugged;
+	const struct hakios_battery_state state = {
+		.size = sizeof(state), .percent_hundredths = percent * 100, .voltage_uv = 3500000 + percent * 8500,
+		.current_ua = !plugged ? -300000 : percent < 100 ? 1500000 : 0, .temperature_hundredths = 2500,
+		.present = 1, .external = plugged, .status = !plugged ? 2 : percent < 100 ? 1 : 4,
+		.charge_uah = VIRTUAL_FULL_UAH / 100 * percent, .full_uah = VIRTUAL_FULL_UAH, .design_uah = VIRTUAL_FULL_UAH,
+		.cycles = 1, .usb_type = plugged ? 2 : 0, .usb_voltage_uv = plugged ? 5000000 : 0,
+		.usb_current_ua = plugged ? 2000000 : 0,
+	};
+
+	hakios_battery_report(&state);
+	printf("battery: a virtual one, %d%%, %s\n", percent, plugged ? "on a charger" : "not on a charger");
+}
+
+bool
+hakios_battery_pretend(uint32_t percent, bool plugged)
+{
+	if (virtual_call == NULL || percent > 100) {
+		return false;
+	}
+	virtual_level = percent;
+	virtual_plugged = plugged;
+	thread_call_enter(virtual_call);
+	return true;
+}
+
+static void
+virtual_battery_init(void)
+{
+	uint32_t percent = 0;
+
+	if (!hakios_board_has(HAKIOS_HAS_VIRTIO) ||
+	    !PE_parse_boot_argn("battery_virtual", &percent, sizeof(percent))) {
+		return;
+	}
+	virtual_call = thread_call_allocate(virtual_battery_report, NULL);
+	(void)hakios_battery_pretend(percent <= 100 ? percent : 100, true);
+}
+
 void
 hakios_battery_init(void)
 {
@@ -468,6 +523,7 @@ hakios_battery_init(void)
 	vm_offset_t page;
 	thread_t thread;
 
+	virtual_battery_init();
 	if (!hakios_board_has(HAKIOS_HAS_BATTERY_UEFI)) return;
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
 	PE_parse_boot_argn("battery_shown", &battery_shown_override, sizeof(battery_shown_override));

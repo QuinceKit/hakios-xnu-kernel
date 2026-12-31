@@ -34,6 +34,8 @@
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
+#include "dns_refuse.h"
+
 extern void HakiosWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/BoardWLAN.cpp */
 
 static LCK_GRP_DECLARE(net_lck_grp, "hakios-net");
@@ -73,6 +75,10 @@ net_if_unit(unsigned unit)
  */
 #define NAMES_MAX       3000
 static uint32_t net_trace, net_names;
+
+/* Boot-arg net_refuse=NAME,NAME: host names (small letters) that are not to be reached: a DNS question for one is answered
+ * here, "no such name", and is not sent. */
+static char net_refuse[256];
 
 static void
 trace_frame(const char *way, const uint8_t *frame, size_t length, size_t whole)
@@ -138,6 +144,24 @@ trace_packet(mbuf_t packet, size_t length)
 
 /* ---- the interface -------------------------------------------------------------------------------- */
 
+/* Answer a DNS question for a name of net_refuse instead of sending it. */
+static bool
+refuse_name(struct net_if *n, mbuf_t packet, size_t length)
+{
+	uint8_t frame[14 + 40 + 8 + 512];
+	static unsigned said;
+
+	if (net_refuse[0] == 0 || length > sizeof(frame) || mbuf_copydata(packet, 0, length, frame) != 0 ||
+	    !dns_refuse(frame, length, net_refuse)) {
+		return false;
+	}
+	if (said++ == 0) {
+		printf("net: a name of net_refuse was asked for, and refused\n");
+	}
+	hakios_net_input_unit((unsigned)(n - net_ifs), frame, length);
+	return true;
+}
+
 /* The stack has a frame to send (a chain of mbufs that starts with the Ethernet header). */
 static errno_t
 net_output(ifnet_t ifp, mbuf_t packet)
@@ -149,9 +173,12 @@ net_output(ifnet_t ifp, mbuf_t packet)
 	if (length <= HAKIOS_NET_FRAME_MAX && n->up) {
 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
 		trace_packet(packet, length);
-		lck_mtx_lock(&n->tx_lock);
-		sent = n->link->transmit(packet, length);
-		lck_mtx_unlock(&n->tx_lock);
+		sent = refuse_name(n, packet, length);
+		if (!sent) {
+			lck_mtx_lock(&n->tx_lock);
+			sent = n->link->transmit(packet, length);
+			lck_mtx_unlock(&n->tx_lock);
+		}
 	}
 	if (sent) {
 		n->count.sent++;
@@ -435,5 +462,6 @@ hakios_net_init(void)
 {
 	PE_parse_boot_argn("net_trace", &net_trace, sizeof(net_trace));
 	PE_parse_boot_argn("net_names", &net_names, sizeof(net_names));
+	PE_parse_boot_arg_str("net_refuse", net_refuse, sizeof(net_refuse));
 	hakios_virtio_net_init();
 }

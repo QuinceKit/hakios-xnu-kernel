@@ -178,6 +178,7 @@ show_pins(void)
 /* ---- I2C by hand (as in board/haptic.c) ---------------------------------------------------------- */
 
 #include "i2c_gpio.h"                /* the two lines, a bit, a byte, the bus taken and given back */
+#include <sys/board/input.h>
 
 static struct i2c_gpio i2c_bus;          /* (its two pins: the board's, at the start) */
 static const char not_at_rest[] = "the I2C bus is not at rest", not_acknowledged[] = "a byte was not acknowledged";
@@ -714,6 +715,43 @@ static const char *const orientation_names[] = {
 
 SYSCTL_NODE(_hw, OID_AUTO, sensors, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the motion sensor");
 
+/*
+ * An orientation that is only said, for a machine without a sensor (QEMU): board/virtio_input.c says portrait at its
+ * start, and later what the host asks for. Darwin is given it as a sensor's, and its motion stack gravity's pull as an
+ * accelerometer at rest that way up would have it, a new sample every POLL_MS: CoreMotion turns no interface on a device
+ * without an accelerometer.
+ */
+static bool pretending;
+
+bool
+hakios_orientation_pretend(int orientation)
+{
+	static const int32_t gravity[][3] = {
+		[ORIENT_PORTRAIT] = { 0, -1000, 0 }, [ORIENT_PORTRAIT_UPSIDE_DOWN] = { 0, 1000, 0 },
+		[ORIENT_LANDSCAPE_LEFT] = { -1000, 0, 0 }, [ORIENT_LANDSCAPE_RIGHT] = { 1000, 0, 0 },
+		[ORIENT_FACE_UP] = { 0, 0, -1000 }, [ORIENT_FACE_DOWN] = { 0, 0, 1000 },
+	};
+
+	if (chip != NULL || orientation < ORIENT_PORTRAIT || orientation > ORIENT_FACE_DOWN) {
+		return false;
+	}
+	lck_spin_lock(&shown_lock);
+	for (unsigned i = 0; i < 3; i++) {
+		shown_mg[i] = gravity[orientation][i];
+	}
+	shown_orientation = orientation;
+	shown_time = mach_absolute_time();
+	shown_number = ++samples;
+	pretending = true;
+	lck_spin_unlock(&shown_lock);
+	PE_parse_boot_argn("motion_hid", &give_motion, sizeof(give_motion));
+	PE_parse_boot_argn("orientation_hid", &give_darwin, sizeof(give_darwin));       /* (imu_start may never have run) */
+	__atomic_store_n(&motion_for_darwin, give_darwin && give_motion ? 1 : 0, __ATOMIC_SEQ_CST);     /* (first: as the thread below) */
+	__atomic_store_n(&followed_for_darwin, give_darwin ? 1 : 0, __ATOMIC_SEQ_CST);
+	printf("imu: a virtual one, %s\n", orientation_names[orientation]);
+	return true;
+}
+
 static int
 sysctl_accel SYSCTL_HANDLER_ARGS
 {
@@ -746,6 +784,15 @@ sysctl_sample SYSCTL_HANDLER_ARGS
 	int length;
 
 	lck_spin_lock(&shown_lock);
+	if (pretending) {
+		uint64_t now = mach_absolute_time(), since;
+
+		absolutetime_to_nanoseconds(now - shown_time, &since);
+		if (since >= POLL_MS * NSEC_PER_MSEC) {
+			shown_time = now;
+			shown_number = ++samples;
+		}
+	}
 	number = shown_number;
 	time = shown_time;
 	rated = shown_rate_ok;

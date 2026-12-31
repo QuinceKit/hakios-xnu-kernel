@@ -4,7 +4,7 @@
 usage: touch.py STEP...
   tap X Y                     a short touch
   hold X Y MS                 touch and stay
-  swipe X0 Y0 X1 Y1 [MS]      drag in MS milliseconds (default 300)
+  swipe X0 Y0 X1 Y1 [MS [STAY]]  drag in MS milliseconds (default 300), and stay there for STAY before lifting
   key NAME [MS]               press a button: lock, home, volup, voldown; fivefingers = five fingers on the
                               screen for MS (held 1500 ms they end the run)
   stacks PROCESS              have the kernel print where the threads of that process are (the
@@ -38,12 +38,20 @@ class Qmp:
     def __init__(self, port=None):
         if os.environ.get('QEMU_QMP'):
             self.sock = socket.socket(socket.AF_UNIX)
+            self.sock.settimeout(120)               # (QEMU talks to one client at a time: another may never let go)
             self.sock.connect(os.environ['QEMU_QMP'])
         else:
             self.sock = socket.create_connection(('127.0.0.1', port or 4445 + 10 * instance()))
         self.file = self.sock.makefile('rw')
-        self.file.readline()                        # the greeting
+        try:
+            self.file.readline()                    # the greeting
+        except TimeoutError:
+            sys.exit('touch.py: QEMU does not answer: is something else connected to it?')
         self.command('qmp_capabilities')
+
+    def close(self):
+        self.file.close()
+        self.sock.close()
 
     def command(self, name, **arguments):
         self.file.write(json.dumps({'execute': name, 'arguments': arguments}) + '\n')
@@ -88,13 +96,16 @@ def main():
         elif step == 'swipe':
             x0, y0, x1, y1 = (float(args.pop(0)) for _ in range(4))
             ms = float(args.pop(0)) if args and args[0][0].isdigit() else 300
-            steps = max(2, int(ms / 16))
+            stay = float(args.pop(0)) if args and args[0][0].isdigit() else 16
+            # as often as a phone's own screen says it, on time: fewer, and a refresh of the screen has nothing new
+            steps = max(2, int(ms / 8))
             qmp.pointer(x0, y0)
             qmp.pointer(x0, y0, True)
+            start = time.monotonic()
             for i in range(1, steps + 1):
-                time.sleep(ms / 1000 / steps)
+                time.sleep(max(0, start + ms / 1000 * i / steps - time.monotonic()))
                 qmp.pointer(x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps)
-            time.sleep(0.016)
+            time.sleep(stay / 1000)
             qmp.pointer(x1, y1, False)
         elif step == 'stacks':
             # F12, the name, Enter: the kernel's virtio keyboard driver takes it as a command

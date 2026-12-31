@@ -80,7 +80,15 @@ struct input_device {
 	/* the pointer */
 	uint32_t                x, y;
 	bool                    pressed, touching, moved;
+	bool                    move_waits;     /* a move has not been passed on yet */
+	uint64_t                next_move;      /* when the next one may be */
 };
+
+/*
+ * A mouse reports up to a thousand positions a second, and backboardd sends messages about each one. Only the newest
+ * is passed on, at most once in this many milliseconds: a little less than two polls, so it is every second poll.
+ */
+#define MOVE_INTERVAL_MS        12
 
 #define MAX_DEVICES     4
 static struct input_device devices[MAX_DEVICES];
@@ -114,7 +122,48 @@ extern void ustacks_now(const char *name);
 #define KEY_F11                 87
 #define KEY_F12                 88
 
-/* F12 NAME Enter: the keys in between spell a process name. Returns true if the key was taken. */
+/* "turn-N" (a UIDeviceOrientation), "mic-on" and "mic-off" */
+static bool
+device_command(const char *name)
+{
+	bool done;
+
+	if (strncmp(name, "turn-", 5) == 0 && name[5] >= '0' && name[5] <= '9' && name[6] == 0) {
+		done = hakios_orientation_pretend(name[5] - '0');
+	} else if (strcmp(name, "mic-on") == 0 || strcmp(name, "mic-off") == 0) {
+		done = hakios_microphone_allow(name[5] == 'n');
+	} else {
+		return false;
+	}
+	if (!done) {
+		printf("virtio-input: \"%s\" refused\n", name);
+	}
+	return true;
+}
+
+/* "battery-N" or "battery-N-unplugged" */
+static bool
+battery_command(const char *name)
+{
+	uint32_t percent = 0;
+	const char *at = name + 8;
+
+	if (strncmp(name, "battery-", 8) != 0 || *at < '0' || *at > '9') {
+		return false;
+	}
+	for (; *at >= '0' && *at <= '9' && percent <= 100; at++) {
+		percent = percent * 10 + (uint32_t)(*at - '0');
+	}
+	if ((*at != 0 && strcmp(at, "-unplugged") != 0) || !hakios_battery_pretend(percent, *at == 0)) {
+		printf("virtio-input: \"%s\" refused\n", name);
+	}
+	return true;
+}
+
+/*
+ * F12 NAME Enter: the keys in between spell a command for the virtual devices, or the name of a process whose stacks
+ * are asked for. Returns true if the key was taken.
+ */
 static bool
 command_key(uint16_t key, uint32_t value)
 {
@@ -141,7 +190,7 @@ command_key(uint16_t key, uint32_t value)
 	} else if (key == KEY_ENTER) {
 		active = false;
 		name[length] = 0;
-		if (length) {
+		if (length && !battery_command(name) && !device_command(name)) {
 			printf("virtio-input: stacks of \"%s\" asked for\n", name);
 			ustacks_now(name);
 		}
@@ -180,6 +229,14 @@ button_for_key(uint16_t key)
 }
 
 static void
+send_move(struct input_device *d)
+{
+	hakios_touch_post(HAKIOS_TOUCH_MOVE, 0, d->x, d->y);
+	d->move_waits = false;
+	clock_interval_to_deadline(MOVE_INTERVAL_MS, NSEC_PER_MSEC, &d->next_move);
+}
+
+static void
 input_event(struct input_device *d, const struct input_event *e)
 {
 	uint32_t button;
@@ -212,8 +269,11 @@ input_event(struct input_device *d, const struct input_event *e)
 		if (d->pressed && !d->touching) {
 			hakios_touch_post(HAKIOS_TOUCH_DOWN, 0, d->x, d->y);
 		} else if (d->pressed && d->moved) {
-			hakios_touch_post(HAKIOS_TOUCH_MOVE, 0, d->x, d->y);
+			d->move_waits = true;           /* input_poll() sends it */
 		} else if (!d->pressed && d->touching) {
+			if (d->move_waits) {
+				send_move(d);
+			}
 			hakios_touch_post(HAKIOS_TOUCH_UP, 0, d->x, d->y);
 		}
 		d->touching = d->pressed;
@@ -247,6 +307,9 @@ input_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		if (returned) {
 			__builtin_arm_dmb(0xb);
 			reg_write(d, VIRTIO_QUEUE_NOTIFY, 0);
+		}
+		if (d->move_waits && mach_absolute_time() >= d->next_move) {
+			send_move(d);
 		}
 	}
 	clock_interval_to_deadline(8, NSEC_PER_MSEC, &deadline);
@@ -338,6 +401,7 @@ hakios_virtio_input_init(void)
 		}
 	}
 	if (device_count) {
+		(void)hakios_orientation_pretend(1);
 		poll_call = thread_call_allocate(input_poll, NULL);
 		input_poll(NULL, NULL);
 	} else {

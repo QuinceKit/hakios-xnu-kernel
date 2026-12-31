@@ -19,6 +19,7 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/board/input.h>
 #include <sys/board/net.h>
+#include <sys/board/sta.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
@@ -262,10 +263,152 @@ static struct hakios_net_link virtio_link = {
 	.poll = virtio_poll,
 };
 
+/*
+ * A radio that is only said to be there: boot-arg virtio_wifi=1 has Darwin take the device for Wi-Fi, with one open network
+ * in reach, which is joined from the start. Its frames are the virtio device's. With Wi-Fi turned off, or the network left,
+ * the link is down and nothing reaches the machine through it, the host's SSH included.
+ */
+#define VIRTUAL_SSID            "Virtual Wi-Fi"
+#define VIRTUAL_FREQUENCY       5180            /* channel 36 */
+
+static _Atomic int radio_phase = HAKIOS_STA_IDLE;
+
+static void
+radio_bss(struct hakios_sta_bss *bss)
+{
+	static const uint8_t rates[] = { 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };        /* 6 to 54 Mbit/s */
+	static const uint8_t address[6] = { 0x02, 'q', 'e', 'm', 'u', 1 };
+	const uint8_t length = sizeof(VIRTUAL_SSID) - 1;
+
+	bzero(bss, sizeof(*bss));
+	memcpy(bss->bssid, address, sizeof(address));
+	memcpy(bss->ssid, VIRTUAL_SSID, length);
+	bss->ssid_length = length;
+	bss->frequency = VIRTUAL_FREQUENCY;
+	bss->rssi = -45;
+	bss->beacon_interval = 100;
+	bss->capability = 1;                    /* an access point, no encryption */
+	bss->elements[0] = 0;                   /* the element with the name */
+	bss->elements[1] = length;
+	memcpy(bss->elements + 2, VIRTUAL_SSID, length);
+	memcpy(bss->elements + 2 + length, rates, sizeof(rates));
+	bss->elements_length = (uint16_t)(2 + length + sizeof(rates));
+}
+
+static int
+radio_leave(void)
+{
+	radio_phase = HAKIOS_STA_IDLE;
+	hakios_net_link_state(false);
+	return 0;
+}
+
+static int
+radio_power(bool on)
+{
+	if (on) {
+		radio_phase = HAKIOS_STA_IDLE;
+	} else {
+		(void)radio_leave();
+		radio_phase = HAKIOS_STA_OFF;
+	}
+	return 0;
+}
+
+static int
+radio_scan(__unused const struct hakios_sta_scan *what)
+{
+	return radio_phase == HAKIOS_STA_OFF ? ENETDOWN : 0;
+}
+
+static void
+radio_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), void *context)
+{
+	struct hakios_sta_bss *bss = kalloc_data(sizeof(*bss), Z_WAITOK | Z_ZERO);
+
+	if (bss != NULL) {
+		radio_bss(bss);
+		each(bss, context);
+		kfree_data(bss, sizeof(*bss));
+	}
+}
+
+static int
+radio_join(const struct hakios_sta_join *what)
+{
+	if (radio_phase == HAKIOS_STA_OFF) {
+		return ENETDOWN;
+	}
+	if (what->ssid_length != sizeof(VIRTUAL_SSID) - 1 || memcmp(what->ssid, VIRTUAL_SSID, what->ssid_length) != 0) {
+		return ENOENT;
+	}
+	radio_phase = HAKIOS_STA_JOINED;
+	hakios_net_link_state(true);
+	return 0;
+}
+
+static void
+radio_state(struct hakios_sta_state *state)
+{
+	bzero(state, sizeof(*state));
+	state->phase = radio_phase;
+	if (state->phase == HAKIOS_STA_JOINED) {
+		radio_bss(&state->bss);
+		state->noise = -95;
+		state->tx_kbps = 866700;
+		state->tx_mcs = 9;
+		state->tx_nss = 2;
+		state->tx_kind = HAKIOS_STA_RATE_VHT;
+		state->tx_mhz = 80;
+	}
+	memcpy(state->country, "US", 2);
+}
+
+static unsigned
+radio_channels(struct hakios_sta_channel *channels, unsigned most)
+{
+	if (most == 0) {
+		return 0;
+	}
+	channels[0] = (struct hakios_sta_channel){ .frequency = VIRTUAL_FREQUENCY };
+	return 1;
+}
+
+static bool
+radio_quality(void)
+{
+	return false;                           /* always heard the same */
+}
+
+static struct hakios_sta_ops virtual_radio = {
+	.power = radio_power,
+	.scan = radio_scan,
+	.heard = radio_heard,
+	.join = radio_join,
+	.leave = radio_leave,
+	.state = radio_state,
+	.channels = radio_channels,
+	.quality = radio_quality,
+};
+
+static void
+virtual_radio_start(void)
+{
+	static const struct hakios_sta_join network = {
+		.ssid = VIRTUAL_SSID, .ssid_length = sizeof(VIRTUAL_SSID) - 1, .security = HAKIOS_STA_OPEN,
+	};
+	int error;
+
+	memcpy(virtual_radio.address, virtio_link.address, sizeof(virtual_radio.address));
+	hakios_sta_attach(&virtual_radio);
+	error = hakios_sta_ask_join_standing(&network);
+	printf("net: a virtual Wi-Fi network, \"%s\"%s\n", VIRTUAL_SSID, error == 0 ? "" : ": not joined");
+}
+
 void
 hakios_virtio_net_init(void)
 {
-	uint32_t enabled = 0;
+	uint32_t enabled = 0, wifi = 0;
 
 	if (!PE_parse_boot_argn("virtio_net", &enabled, sizeof(enabled)) || !enabled) {
 		return;
@@ -274,8 +417,13 @@ hakios_virtio_net_init(void)
 		printf("net: disabled: this board's board.dts lists no \"virtio\" (an emulator's MMIO transport)\n");
 		return;
 	}
+	(void)PE_parse_boot_argn("virtio_wifi", &wifi, sizeof(wifi));
+	virtio_link.wireless = wifi != 0;
+	virtio_link.up = wifi == 0;             /* (a radio's: once the network is joined) */
 	if (!virtio_net_start(virtio_link.address) || !hakios_net_attach(&virtio_link)) {
 		printf("net: no network interface\n");
+	} else if (wifi != 0) {
+		virtual_radio_start();
 	}
 }
 

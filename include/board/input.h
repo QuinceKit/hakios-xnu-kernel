@@ -107,6 +107,12 @@ struct hakios_battery_state {
 	int32_t minutes_to_empty, minutes_to_full;
 };
 void hakios_battery_report(const struct hakios_battery_state *state);
+/* boot-arg battery_virtual=N: another charge for the battery that is not there; false if there is no such battery */
+bool hakios_battery_pretend(uint32_t percent, bool plugged);
+/* a UIDeviceOrientation for a machine without a motion sensor (board/imu.c); false if it has one, or for another number */
+bool hakios_orientation_pretend(int orientation);
+/* whether the host's microphone may be listened to while Darwin records (board/virtio_sound.c); at the start it may not */
+bool hakios_microphone_allow(bool allowed);
 void hakios_net_init(void);            /* en0, if there is something to carry its frames: sys/board/net.h */
 void hakios_cpufreq_init(void);        /* boot-arg cpufreq=1: the phone's processor at full speed */
 void hakios_ddr_init(bool with_cpufreq); /* boot-arg ddr=: the memory's bandwidth, asked of RPMh (bsd/dev/board/ddr.c) */

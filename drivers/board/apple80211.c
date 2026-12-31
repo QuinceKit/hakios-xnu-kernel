@@ -854,7 +854,7 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 {
 	static unsigned said;
 
-	if (said < 200) {
+	if (event != HAKIOS_STA_QUALITY && said < 200) {     /* (that one comes every two seconds) */
 		said++;
 		printf("apple80211: the station says: %s, %d\n", event == HAKIOS_STA_POWER ? "power" : event == HAKIOS_STA_SCAN_DONE ?
 		    "a scan is over" : event == HAKIOS_STA_JOIN_DONE ? "a join is over" : "the link", status);

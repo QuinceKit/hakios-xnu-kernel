@@ -32,9 +32,9 @@
  * ORIENTATION_WAIT_S of backboardd's start, nothing is made and nothing is looked at again. Once the kernel says 0
  * (the chip lost, the run's end) the looking stops and the service keeps what it said last.
  *
- * The two calls that make the events are looked up by name (IOHIDEventCreate, IOHIDEventCreateVendorDefinedEvent),
- * not linked: a Darwin without one of them gets no orientation service and a line that says so, not a backboardd that
- * does not start.
+ * The calls that make the events are looked up by name, not linked: IOHIDEventCreateDeviceOrientationEventWithUsage,
+ * or where there is none IOHIDEventCreate, and IOHIDEventCreateVendorDefinedEvent. A Darwin without them gets no
+ * orientation service and a line that says so, not a backboardd that does not start.
  *
  * This file is included in the middle of each library's input part, after make_service(), say() and the HID
  * declarations it uses, and is compiled with that part by workbench/backboard_input_test.c and
@@ -105,8 +105,19 @@ typedef IOHIDEventRef (*orientation_event_fn)(CFAllocatorRef allocator, uint32_t
 typedef IOHIDEventRef (*orientation_vendor_fn)(CFAllocatorRef allocator, uint64_t time, uint32_t page, uint32_t usage,
     uint32_t version, const uint8_t *data, CFIndex length, uint32_t options);
 
+typedef IOHIDEventRef (*orientation_usage_fn)(CFAllocatorRef allocator, uint64_t time, uint32_t usage, uint32_t options);
+
 static orientation_event_fn orientation_event_create;
+static orientation_usage_fn orientation_usage_create;   /* IOKit's own maker of this event: see orientation_send() */
 static orientation_vendor_fn orientation_vendor_create;
+
+/*
+ * Set by hid_motion.h's thread once the accelerometer's service is made, or will not be. The orientation's comes after
+ * it: CoreMotion's orientation notifier in backboardd starts as soon as the orientation's service shows, and one that finds
+ * no accelerometer then takes the device for one whose sensor processor has to be asked, and never turns the interface.
+ */
+#define ORIENTATION_MOTION_WAIT_S       10
+static volatile bool orientation_motion_settled;
 
 /* A number the kernel says (an int sysctl), or -1 when it says none. */
 static int
@@ -143,7 +154,17 @@ orientation_send(IOHIDServiceClientRef service, int orientation, uint64_t stamp)
 	for (unsigned i = 0; i < sizeof(when); i++) {
 		when[i] = (uint8_t)(stamp >> (8 * i));          /* (as the processor's own: little-endian) */
 	}
-	if ((event = orientation_event_create(NULL, HID_EVENT_ORIENTATION, stamp, 0)) == NULL) {
+	/*
+	 * With IOKit's own maker where there is one: on iOS 26.6.2 the two fields set below did not stay in an event of
+	 * IOHIDEventCreate()'s, CoreMotion read orientation 0 out of every one, and the interface never turned.
+	 */
+	if (orientation_usage_create != NULL) {
+		event = orientation_usage_create(NULL, stamp, orientation_usage(orientation), 0);
+	} else if ((event = orientation_event_create(NULL, HID_EVENT_ORIENTATION, stamp, 0)) != NULL) {
+		IOHIDEventSetIntegerValue(event, FIELD_ORIENTATION_KIND, ORIENTATION_KIND_USAGE);
+		IOHIDEventSetIntegerValue(event, FIELD_ORIENTATION_USAGE, (CFIndex)orientation_usage(orientation));
+	}
+	if (event == NULL) {
 		return false;
 	}
 	if ((child = orientation_vendor_create(NULL, stamp, HID_PAGE_SENSOR_TIME, HID_USAGE_SENSOR_TIME, 0, when, sizeof(when), 0))
@@ -151,8 +172,6 @@ orientation_send(IOHIDServiceClientRef service, int orientation, uint64_t stamp)
 		CFRelease(event);
 		return false;
 	}
-	IOHIDEventSetIntegerValue(event, FIELD_ORIENTATION_KIND, ORIENTATION_KIND_USAGE);
-	IOHIDEventSetIntegerValue(event, FIELD_ORIENTATION_USAGE, (CFIndex)orientation_usage(orientation));
 	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
 	IOHIDEventAppendEvent(event, child, 0);
 	CFRelease(child);
@@ -189,6 +208,7 @@ orientation_service_make(IOHIDEventSystemClientRef client)
 	IOHIDServiceClientRef service;
 
 	orientation_event_create = (orientation_event_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreate");
+	orientation_usage_create = (orientation_usage_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreateDeviceOrientationEventWithUsage");
 	orientation_vendor_create = (orientation_vendor_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreateVendorDefinedEvent");
 	if (orientation_event_create == NULL || orientation_vendor_create == NULL) {
 		say("hakios: orientation: this Darwin's IOKit has no %s: no orientation service\n",
@@ -219,6 +239,10 @@ orientation_thread(void *client)
 			return NULL;
 		}
 		sleep(1);
+	}
+	for (waited = 0; waited < ORIENTATION_MOTION_WAIT_S * 10 && !orientation_motion_settled &&
+	    orientation_kernel_number("hw.sensors.motion") == 1; waited++) {
+		usleep(100 * 1000);
 	}
 	if ((service = orientation_service_make((IOHIDEventSystemClientRef)client)) == NULL) {
 		return NULL;
