@@ -522,8 +522,11 @@ no_prewarm(__unused id self, __unused SEL selector, __unused unsigned version, _
 /*
  * The photograph's encoder: HEIC is HEVC, and VideoToolbox here has only the iPhone's hardware HEVC encoders.
  * Apple's software codec (VCPHEVC.videocodec) has an encoder its own registration leaves out; it is
- * registered here, as the codec registers its decoder.
+ * registered here, as the codec registers its decoder. In QEMU a video's pictures go to the computer instead
+ * (video_encoder.c).
  */
+void *hakios_video_encoder(void *create);        /* video_encoder.c */
+
 static void
 register_hevc_encoder(void)
 {
@@ -544,7 +547,7 @@ register_hevc_encoder(void)
 		kCFBooleanFalse };
 	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
-	int status = register_encoder('hvc1', info, create);
+	int status = register_encoder('hvc1', info, hakios_video_encoder(create));
 
 	CFRelease(info);
 	say("hakios: cameracaptured: the software HEVC encoder registered for 'hvc1' (%d)\n", status);
@@ -728,7 +731,7 @@ place_picture(CVPixelBufferRef from, CVPixelBufferRef to, const struct direct_pl
 	}
 	/* (the values are the source's range already: nothing to convert) */
 	direct_scale(&f, 1, y + p->left, y_stride, uv + p->left, uv_stride, p->picture_width, p->canvas_height, 0, p->canvas_height,
-	    false);
+	    false, false);
 }
 
 /* a sample buffer of BUFFER with all that is known of SAMPLE, or NULL */
