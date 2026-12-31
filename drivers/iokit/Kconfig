@@ -54,5 +54,5 @@ config IOKIT_FAIRPLAY
 config IOKIT_HOST_GPU
 	def_bool y
 	help
-	  HakiosHostGPU: memory shared with the computer QEMU runs on, which an app maps to reach that computer's GPU
-	  (HakiosHostGPU.cpp): there when QEMU has the device (tools/qemu-kernel.sh --host-gpu).
+	  HakiosHostGPU: memory shared with the computer QEMU runs on, of which an app gets a slot to reach that computer's
+	  GPU (HakiosHostGPU.cpp): there when QEMU has the device (tools/qemu-kernel.sh --host-gpu).

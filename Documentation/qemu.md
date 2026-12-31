@@ -40,7 +40,7 @@ is, as `./bench` does on a phone (`BENCH_IDENTITY`), for a loader built without 
 | Keyboard, tablet | virtio input devices, which the kernel's input path takes. |
 | Sound | A virtio sound device (`--audio`): `/dev/hakios-audio`, 48 kHz, two channels of 16 bits. |
 | Disks | The root from the payload's RAM disk (`/dev/md0`); a second image on the virtio block device (`/dev/rvblk0`). |
-| Memory shared with the host | `--host-gpu FILE`: QEMU's ivshmem device (PCI), which the kernel gives programs as the IOKit service `HakiosHostGPU`. |
+| Memory shared with the host | `--host-gpu FILE`: QEMU's ivshmem device (PCI), of which the kernel gives each program one slot of its own, empty, through the IOKit service `HakiosHostGPU` (`drivers/iokit/host_slots.h`); the words about the screen only iOS's window server. |
 | Camera | `camera_virtual=1` with `--host-gpu FILE`: `/dev/hakios-camera`, whose frames a program of the host writes into the last 10 MB of that memory (`include/board/virtual_camera.h`); dark frames without one. It passes host tests, and iOS's Camera app was seen on it in QEMU: about 15 frames a second, and a photo taken. The frames are as a phone's sensor gives them, on their side. |
 | Touch, on an emulated processor | `attention_limit=1`: iOS's window server tells AttentionAwareness of one finger event in five seconds only, and keeps no record of them for analytics; each cost it more than the touch itself (`userland/userland/src/inject.c`). |
 
@@ -132,7 +132,7 @@ The commands, by what of the kernel they try (one file of `tools/qemu-init/` eac
 | `ioreg [DEPTH]` | IOKit's registry, the IOService plane from its root: asked in MIG messages (host_get_io_main, io_registry_get_root_entry, the children's iterators), as IOKit.framework asks it. |
 | `ioprop PATH KEY` | A property of a registry entry (io_registry_entry_from_path, get_property_bytes): `ioprop IOService:/ IOPlatformSerialNumber` is the serial number the loader made. |
 | `draw` | A picture on the screen as the window server puts one there: IOCoreSurfaceRoot's and the framebuffer's user clients opened (io_service_open_extended), a surface made and its memory mapped (io_connect_method), drawn in, and swapped onto the screen (SwapBegin, SwapEnd). |
-| `hostgpu` | The memory shared with the host (`--host-gpu FILE`), through the user client of `HakiosHostGPU`: its size, two mappings of it, 16-byte vectors stored at unaligned addresses through one and read through the other (0xa1 at byte 1 of the file, 0xa2 across its first 16 KB, 0xa3 at its end). |
+| `hostgpu` | The memory shared with the host (`--host-gpu FILE`), through the user client of `HakiosHostGPU`: two clients get a slot each, 16-byte vectors stored at unaligned addresses in one are not in the other, the first page cannot be written and the screen's words are refused; a slot whose client was closed is given out again only once its memory is no longer mapped, and is empty then. `tools/qemu/host_slots.py FILE` has to run on the host, from before the device starts. |
 | **Devices** (`devices.c`) | |
 | `input [COUNT]` | What the touch screen and the buttons say (`/dev/hakios-touch`), as the kernel's input path hands it on. |
 | `tone HZ [SECONDS]` | A sine wave written to the sound device, through the virtio sound driver. |

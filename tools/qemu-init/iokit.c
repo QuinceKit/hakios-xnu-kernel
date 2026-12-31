@@ -22,6 +22,7 @@
 #define MIG_io_registry_entry_from_path         2809
 #define MIG_io_registry_entry_get_property_bytes 2812
 #define MIG_io_registry_entry_get_child_iterator 2813
+#define MIG_io_service_close                    2816
 #define MIG_io_registry_get_root_entry          2827
 #define MIG_io_registry_entry_get_name_in_plane 2843
 #define MIG_io_service_open_extended            2862
@@ -530,7 +531,12 @@ command_draw(int argc, char **argv)
 	say(line);
 }
 
-/* ---- hostgpu: the memory shared with the host (drivers/iokit/HakiosHostGPU.cpp; qemu-kernel.sh --host-gpu) ---- */
+/*
+ * ---- hostgpu: the memory shared with the host (drivers/iokit/HakiosHostGPU.cpp; qemu-kernel.sh --host-gpu) ----
+ *
+ * What a program gets of it, and that it gets no more: a slot of its own, empty. On the host tools/qemu/host_slots.py (or
+ * the Metal driver's metal-gpu) has to run, which empties the slots.
+ */
 
 #define MAP_ANYWHERE            1       /* kIOMapAnywhere */
 
@@ -567,12 +573,78 @@ store_vector(uint8_t *to, uint8_t value)
 	return 1;
 }
 
+/* the client's memory of TYPE: 0 the first page, 1 its slot, 2 the screen's words. NULL: it is refused */
+static uint8_t *
+map_memory(uint32_t connection, uint32_t type, uint64_t *size)
+{
+	union message message;
+	struct map_request *r = (struct map_request *)&message;
+	struct map_reply *reply = (struct map_reply *)&message;
+
+	r->descriptors = 1;
+	r->task = (uint32_t)trap8(TRAP_task_self, 0, 0, 0, 0, 0, 0, 0, 0);
+	r->pad1 = 0;
+	r->task_disposition_and_type = (uint32_t)MACH_MSG_TYPE_COPY_SEND << 16 | (uint32_t)MACH_MSG_PORT_DESCRIPTOR << 24;
+	r->ndr = 0x0000000001000000ull;
+	r->memory_type = type;
+	r->address = r->size = 0;
+	r->flags = MAP_ANYWHERE;
+	if (call_with(connection, MIG_io_connect_map_memory_into_task, &message, sizeof(*r), 1) != 0 || reply->result != 0) {
+		return NULL;
+	}
+	*size = reply->size;
+	return (uint8_t *)reply->address;
+}
+
+/* a client with a slot, mapped once the host has emptied it (five seconds at the most) */
+struct host_client {
+	uint32_t connection;
+	uint64_t slot, size;
+	uint8_t *memory;
+};
+
+static int
+host_client(uint32_t service, struct host_client *c)
+{
+	uint64_t size;
+
+	*c = (struct host_client){ .connection = open_service(service) };
+	if (c->connection == 0 || map_memory(c->connection, 1, &size) != NULL ||
+	    connect_method(c->connection, 0, NULL, 0, NULL, 0, &c->slot, 1, NULL, 0) != 0) {
+		return 0;
+	}
+	for (int i = 0; i < 500 && c->memory == NULL; i++) {
+		c->memory = map_memory(c->connection, 1, &c->size);
+		if (c->memory == NULL) {
+			sleep_us(10000);
+		}
+	}
+	return c->memory != NULL;
+}
+
+/* closed as a program closes it that keeps the port, and with that the memory */
+static void
+host_client_close(struct host_client *c)
+{
+	union message message;
+
+	call(c->connection, MIG_io_service_close, &message, sizeof(struct header));
+}
+
+static void
+hostgpu_failed(const char *what)
+{
+	say("hostgpu: ");
+	say(what);
+	say(": FAILED\n");
+}
+
 void
 command_hostgpu(int argc, char **argv)
 {
 	union message message;
+	struct host_client a, b, c;
 	uint64_t size = 0;
-	uint8_t *window[2];
 	long code;
 	(void)argc;
 	(void)argv;
@@ -584,42 +656,72 @@ command_hostgpu(int argc, char **argv)
 		say("hostgpu: no service HakiosHostGPU\n");
 		return;
 	}
-	/* (two clients at once: what one writes the other reads) */
-	for (int i = 0; i < 2; i++) {
-		uint32_t connection = open_service(service);
-		struct map_request *r = (struct map_request *)&message;
-		struct map_reply *reply = (struct map_reply *)&message;
-
-		if (connection == 0 || connect_method(connection, 0, NULL, 0, NULL, 0, &size, 1, NULL, 0) != 0) {
-			say("hostgpu: the service does not open, or will not say its size\n");
-			return;
-		}
-		r->descriptors = 1;
-		r->task = (uint32_t)trap8(TRAP_task_self, 0, 0, 0, 0, 0, 0, 0, 0);
-		r->pad1 = 0;
-		r->task_disposition_and_type = (uint32_t)MACH_MSG_TYPE_COPY_SEND << 16 | (uint32_t)MACH_MSG_PORT_DESCRIPTOR << 24;
-		r->ndr = 0x0000000001000000ull;
-		r->memory_type = 0;
-		r->address = r->size = 0;
-		r->flags = MAP_ANYWHERE;
-		if (call_with(connection, MIG_io_connect_map_memory_into_task, &message, sizeof(*r), 1) != 0 ||
-		    reply->result != 0 || reply->size != size) {
-			say("hostgpu: the window is not mapped\n");
-			return;
-		}
-		window[i] = (uint8_t *)reply->address;
+	if (!host_client(service, &a) || !host_client(service, &b)) {
+		hostgpu_failed("two clients with a slot each (does tools/qemu/host_slots.py run on the host?)");
+		return;
 	}
-	/* at the start, across the first two pages, and at the very end; the host finds them in its file */
-	uint64_t places[3] = { 1, 0x4000 - 7, size - 17 };
-	for (uint32_t i = 0; i < 3; i++) {
-		if (!store_vector(window[0] + places[i], (uint8_t)(0xa1 + i)) || window[1][places[i]] != 0xa1 + i ||
-		    window[1][places[i] + 15] != 0xa1 + i) {
-			say("hostgpu: what was written is not what is read\n");
+	const uint32_t *page = (const uint32_t *)map_memory(a.connection, 0, &size);
+	if (page == NULL || size != 0x4000 || a.size != page[1] || b.size != page[1] || a.slot == b.slot) {
+		hostgpu_failed("the first page, and two slots of the size it says");
+		return;
+	}
+	/* (the kernel writes the bytes there, as this program: EFAULT) */
+	long zeros = syscall6(SYS_open, (long)"/dev/zero", 0, 0, 0, 0, 0);
+	if (syscall6(SYS_read, zeros, (long)page, 4, 0, 0, 0) != -14) {
+		hostgpu_failed("a first page that cannot be written");
+		return;
+	}
+	syscall6(SYS_close, zeros, 0, 0, 0, 0, 0);
+	for (uint32_t type = 2; type < 5; type++) {
+		if (map_memory(a.connection, type, &size) != NULL) {
+			hostgpu_failed("the screen's words, or something else, refused");
 			return;
 		}
 	}
+	/* across the first two pages, and at the very end */
+	uint64_t places[2] = { 0x4000 - 7, a.size - 17 };
+	for (uint32_t i = 0; i < 2; i++) {
+		if (!store_vector(a.memory + places[i], (uint8_t)(0xa1 + i)) || b.memory[places[i]] != 0) {
+			hostgpu_failed("what one client writes, there and not in the other's slot");
+			return;
+		}
+	}
+	/* closed, but its memory is still mapped: nobody else is to get the slot */
+	host_client_close(&a);
+	if (!host_client(service, &c) || c.slot == a.slot || a.memory[places[1]] != 0xa2) {
+		hostgpu_failed("a slot whose memory is still mapped, given to nobody");
+		return;
+	}
+	host_client_close(&c);
+	release(c.connection);
+	/* now the memory goes, and some time after that the slot is another's: the first that is free */
+	release(a.connection);
+	for (int i = 0; ; i++) {
+		if (!host_client(service, &c)) {
+			hostgpu_failed("a client after others were closed");
+			return;
+		}
+		if (c.slot == a.slot) {
+			break;
+		}
+		host_client_close(&c);
+		release(c.connection);
+		if (i == 100) {
+			hostgpu_failed("a slot given out again");
+			return;
+		}
+		sleep_us(20000);
+	}
+	if (c.memory[places[0]] != 0 || c.memory[places[0] + 15] != 0 || c.memory[places[1]] != 0) {
+		hostgpu_failed("a slot given out again, empty");
+		return;
+	}
+	host_client_close(&b);
+	host_client_close(&c);
+	release(b.connection);
+	release(c.connection);
 	char line[120];
-	size_t at = append_number(line, append(line, 0, sizeof(line), "hostgpu: "), sizeof(line), size);
-	append(line, at, sizeof(line), " bytes shared with the host, unaligned vectors written: OK\n");
+	size_t at = append_number(line, append(line, 0, sizeof(line), "hostgpu: "), sizeof(line), c.size);
+	append(line, at, sizeof(line), " bytes shared with the host for each client alone, given on empty: OK\n");
 	say(line);
 }

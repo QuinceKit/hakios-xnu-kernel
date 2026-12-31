@@ -309,6 +309,7 @@ F:	tools/qemu-init/
 T:	workbench/touch_test.py
 F:	drivers/board/virtio.h
 F:	drivers/iokit/HakiosHostGPU.cpp
+F:	drivers/iokit/host_slots.h
 F:	drivers/board/virtio_blk.c
 F:	drivers/board/virtio_net.c
 F:	drivers/board/dns_refuse.h
@@ -319,6 +320,7 @@ F:	include/board/virtual_camera.h
 T:	workbench/virtual_camera_test.c
 T:	workbench/dns_refuse_test.c
 T:	workbench/host_refuse_test.c
+T:	workbench/host_slots_test.c
 T:	workbench/qemu_boot_test.sh (with a kernel: make qemu)
 T:	workbench/qemu_smp_test.sh (with a kernel: make qemu)
 T:	workbench/qemu_helpers_test.py

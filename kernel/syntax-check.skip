@@ -20,3 +20,6 @@ bsd/kern/kern_minimac.c
 
 # Skywalk's kernel pipe and the mbuf KPI's private headers (the Bluetooth bridge bluetoothd opens)
 bsd/dev/hakios_bt_host.c
+
+# a header the build makes with MIG (mach/mach_vm.h): who still has a slot's memory is asked of the VM
+iokit/Kernel/HakiosHostGPU.cpp
