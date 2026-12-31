@@ -1995,6 +1995,76 @@ hid_start(IOHIDEventSystemClientRef client)
 	}
 }
 
+/*
+ * AttentionAwareness is told of the fingers' events, so that the display is not put to sleep in front of somebody. For
+ * each event and each of its clients it also sends a record to Apple's analytics, and emulated that kept a processor
+ * busy while a finger was down, and for minutes after a scroll. The records are not made; and as the shortest time
+ * until the display sleeps is 30 s, one finger event in five seconds says as much. Other events are all passed on.
+ */
+#define HID_EVENT_DIGITIZER     11
+#define ATTENTION_INTERVAL_US   5000000
+
+extern uint32_t IOHIDEventGetType(IOHIDEventRef event);
+#ifdef __APPLE__        /* (a host's compiler, which builds this part for the tests, has no Objective-C runtime) */
+static void (*orig_attention)(id, SEL, IOHIDEventRef, uint64_t, uint64_t, id);
+static _Atomic uint64_t attention_last;
+
+static void
+attention_event(id self, SEL sel, IOHIDEventRef event, uint64_t mask, uint64_t timestamp, id sender)
+{
+	if (event != NULL && IOHIDEventGetType(event) == HID_EVENT_DIGITIZER) {
+		uint64_t now = micros(mach_absolute_time()), last = attention_last;
+
+		if (last != 0 && now - last < ATTENTION_INTERVAL_US) {
+			return;
+		}
+		attention_last = now;
+	}
+	orig_attention(self, sel, event, mask, timestamp, sender);
+}
+
+static void
+attention_record(__unused id self, __unused SEL sel, __unused id client, __unused id event)
+{
+}
+
+static void
+attention_limit(void)
+{
+	Class service, logger;
+	Method event, record;
+	char arguments[2048] = "";
+	size_t size = sizeof(arguments);
+
+	/* (boot-arg attention_limit=1, for an emulated processor: a phone can afford them, and its display's timer counts from
+	 * the last of them) */
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || strstr(arguments, "attention_limit=1") == NULL) {
+		return;
+	}
+	dlopen("/System/Library/PrivateFrameworks/AttentionAwareness.framework/AttentionAwareness", RTLD_LAZY);
+	service = objc_getClass("AWAttentionAwareService");
+	logger = objc_getClass("AWSampleLogger");
+	event = service != NULL ? class_getInstanceMethod(service,
+	    sel_registerName("processHIDEvent:mask:timestamp:senderID:")) : NULL;
+	record = logger != NULL ? class_getClassMethod(logger, sel_registerName("client:event:")) : NULL;
+	if (event != NULL) {
+		/* the original first: another thread can call the replacement the moment it is set */
+		orig_attention = (void (*)(id, SEL, IOHIDEventRef, uint64_t, uint64_t, id))method_getImplementation(event);
+		method_setImplementation(event, (IMP)attention_event);
+	}
+	if (record != NULL) {
+		method_setImplementation(record, (IMP)attention_record);
+	}
+	say("hakios: attention: finger events %s, analytics records %s\n", event != NULL ? "limited" : "as they were",
+	    record != NULL ? "off" : "as they were");
+}
+#else
+static void
+attention_limit(void)
+{
+}
+#endif
+
 static unsigned skipped_moves;          /* (input_thread: moves a later one of the same finger made stale) */
 
 static void *
@@ -2028,6 +2098,7 @@ input_thread(__unused void *arg)
 		return NULL;
 	}
 	sleep(3);                       /* let backboardd get as far as starting its event server */
+	attention_limit();
 	for (unsigned i = 0; screen == NULL && i < sizeof(types) / sizeof(types[0]); i++) {
 		/* this waits until the server (this very program) answers */
 		client = IOHIDEventSystemClientCreateWithType(NULL, types[i], NULL);

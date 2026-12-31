@@ -1674,6 +1674,65 @@ library_prewarm(id self, SEL selector, BOOL warm)
 	original_library_prewarm(self, selector, warm);
 }
 
+/*
+ * The home screen's root folder told that it is seen. SpringBoard's icon manager has a content visibility and hands it
+ * to its root folder's controller when it changes (-[SBHIconManager setContentVisibility:]). Emulated, the controller
+ * was there only after the change to "visible", and stayed at the "hidden" it had been made with: no icon of the home
+ * screen or the dock was ever asked for (-[SBIconImageView delayedImageUpdateDueToContentVisibility]), only their
+ * names were there. So it is handed on as well when the manager gets the controller and when the folder comes into view.
+ */
+static void (*original_set_root)(id, SEL, id);
+static void (*original_root_appears)(id, SEL, id);
+
+static void
+root_folder_seen(id manager)
+{
+	SEL own = sel_registerName("contentVisibility"), set = sel_registerName("setContentVisibility:");
+	id root = ((id (*)(id, SEL))objc_msgSend)(manager, sel_registerName("rootViewController"));
+
+	if (root == nil || !class_respondsToSelector(object_getClass(root), own) ||
+	    !class_respondsToSelector(object_getClass(root), set)) {
+		return;
+	}
+	long is = ((long (*)(id, SEL))objc_msgSend)(root, own);
+	long should = ((long (*)(id, SEL))objc_msgSend)(manager, sel_registerName("effectiveRootFolderControllerContentVisibility"));
+
+	if (is != should) {
+		say("hakios: the home screen's root folder: its visibility was %ld, the icon manager's is %ld\n", is, should);
+		((void (*)(id, SEL, long))objc_msgSend)(root, set, should);
+	}
+}
+
+static void
+set_root(id self, SEL selector, id root)
+{
+	original_set_root(self, selector, root);
+	root_folder_seen(self);
+}
+
+static void
+root_appears(id self, SEL selector, id controller)
+{
+	original_root_appears(self, selector, controller);
+	root_folder_seen(self);
+}
+
+static void
+home_screen_seen(void)
+{
+	Class manager = objc_getClass("SBHIconManager");
+	Method set = manager ? class_getInstanceMethod(manager, sel_registerName("setRootViewController:")) : NULL;
+	Method appears = manager ? class_getInstanceMethod(manager, sel_registerName("rootFolderControllerViewWillAppear:")) : NULL;
+
+	if (set == NULL || appears == NULL ||
+	    !class_respondsToSelector(manager, sel_registerName("effectiveRootFolderControllerContentVisibility"))) {
+		say("hakios: the home screen's root folder: left alone (methods not found)\n");
+		return;
+	}
+	original_set_root = (void (*)(id, SEL, id))method_setImplementation(set, (IMP)set_root);
+	original_root_appears = (void (*)(id, SEL, id))method_setImplementation(appears, (IMP)root_appears);
+}
+
 static void
 home_screen_pages(void)
 {
@@ -1931,6 +1990,7 @@ hakios_springboard_init(void)
 	display_link_rates();
 	focus_updates_off();
 	home_screen_pages();
+	home_screen_seen();
 	/*
 	 * Everything the Metal driver says, it says with printf, and SpringBoard's standard output
 	 * goes nowhere -- so inside this process every refusal our driver prints has been invisible.

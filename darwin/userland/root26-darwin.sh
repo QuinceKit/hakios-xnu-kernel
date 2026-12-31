@@ -290,6 +290,11 @@ if [ -f "$OBJ/ArcturusEngine" ]; then
 	cp "$IOS_REPO/graphics/arcturus/runtime/ArcturusEngine.plist" "$T/lib/ArcturusEngine.bundle/Info.plist"
 	ln -sfn ArcturusEngine.bundle "$T/lib/HakiosMetal.bundle"
 	echo "  Arcturus Engine: lib/ArcturusEngine.bundle (HakiosMetal.bundle -> ArcturusEngine.bundle)"
+elif [ -n "${METAL_BUNDLE:-}" ]; then
+	# METAL_BUNDLE=DIR: another plug-in, a whole HakiosMetal.bundle whose Info.plist names its principal class (Metal takes
+	# that one when the bundle has not the class the kernel names)
+	cp -r "$METAL_BUNDLE" "$T/lib/HakiosMetal.bundle"
+	echo "  the Metal plug-in: lib/HakiosMetal.bundle ($METAL_BUNDLE)"
 elif [ -f "$OBJ/HakiosMetal" ]; then
 	mkdir -p "$T/lib/HakiosMetal.bundle"
 	cp "$OBJ/HakiosMetal" "$T/lib/HakiosMetal.bundle/HakiosMetal"
@@ -339,6 +344,11 @@ rm -f "$ENT"
 # Settings does nothing, no app gets a position), and mkimage26 only puts /usr/libexec/locationd (40 MB) in the
 # image when a job names it. Its Mach services stay on demand (--rest), so it runs only when an app asks.
 (cd "$US" && ALLOW="audio bluetooth locationd ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
+# LEAVE_OUT_JOBS="com.apple.homed ...": jobs an image does without
+for job in ${LEAVE_OUT_JOBS:-}; do
+	rm -f "$J/$job.plist"
+	echo "  no job $job"
+done
 for job in "$J"/*audiomxd* "$J"/*bluetoothd*; do
 	if [ -e "$job" ]; then echo "  job $(basename "$job")"; fi
 done
@@ -486,6 +496,10 @@ echo "/hakios/lib/libhakios-gnss.dylib gpsd" >> $T/etc/inject.conf
 # their registration, talks to gpsd in a protocol gpsd does not serve, and blocks every client behind its
 # harvest controller's send to fairplayd, which exits as soon as it starts here.
 echo "/hakios/lib/libhakios-locationd.dylib locationd" >> $T/etc/inject.conf
+# backboardd past an assertion of its software renderer (darwin/userland/inject_ogl.c)
+echo "/hakios/lib/libhakios-ogl.dylib backboardd" >> $T/etc/inject.conf
+# the icons are kept as they are drawn, not compressed (src: darwin/userland/inject_icons.c)
+echo "/hakios/lib/libhakios-icons.dylib iconservicesagent" >> $T/etc/inject.conf
 # Weather and the programs of its bundle that link WeatherCore (and the two others that do): the state Weather
 # saves written in the order it is read, so it reads back at launch (darwin/userland/inject_weather.c; WeatherCore's
 # part in every one of them, Weather's own only in Weather)

@@ -3,7 +3,7 @@
 phone's ARMv8.2 cores: every arm64e Mach-O goes through pacstrip, the dyld shared cache is the one
 pacstrip rewrote (darwin26/dyld-strip).
 
-usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--metal] OUT.apfs      (IOS: the unpacked IPSW, default ios27 beside the
+usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1|all] mkimage26.py [--min | --prune] [--metal] OUT.apfs      (IOS: the unpacked IPSW, default ios27 beside the
                                                               repository; darwin/tools/unpack.sh)
 
   --min   only what proves the user space runs: launchd, dyld, the cache and a few programs of /bin
@@ -17,6 +17,9 @@ usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--
           them (the machine-learning ones excepted: METAL_LEFT_OUT). About 0.3 GB more: an image for the
           flash (darwin/tools/darwin-write.py), past what one fastboot download takes into RAM; and so with
           the frameworks' resources whole as well (flash_resource: models, tables; 2.6 GB more)
+  METAL=1    the shaders SpringBoard needs with metal=1 (METAL_FILES), and none of the others
+  METAL=all  the same Metal libraries as --metal, without the other resources: for a disk in QEMU, where any program
+             may draw with Metal, and an image may be larger than 4 GiB
 
 /System/Library/Extensions/HakiosMetal.bundle leads to /hakios/lib/HakiosMetal.bundle, the plug-in Metal opens
 when the kernel names it (boot-arg metal=1; components/metal/plugin/plugin, built by darwin/userland/metal.sh into the small image).
@@ -28,10 +31,13 @@ System/Library/xpc/launchd.plist; without it /System/Library/LaunchDaemons leads
 as on 16.5 (enough for the restore-mode boot of the first probes, not for a normal one).
 
 EXTRA_APPS="DIR.app ...": applications of one's own, into /Applications with the system's (arm64, signed already).
+HOME_WIDGETS=0: a first home screen without widgets (they are drawn again and again while they wait for their data).
 LEAVE_OUT_APPS="NAME ...": more of the system's applications that --prune leaves out.
+PLAIN_SPEAKER=1: the speaker plays what it is given, at its volume (plain_speaker(), for QEMU).
 
 PACSTRIP=FILE: the pacstrip the arm64e files go through, by default arch/arm64/tools/pacstrip (darwin/userland/env.sh builds it).
 """
+import glob
 import importlib.util
 import os
 import plistlib
@@ -125,6 +131,7 @@ METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/', 'System/Li
                   'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNeuralNetwork.framework/',
                   'System/Library/PrivateFrameworks/GPUToolsReplay.framework/')
 METAL = False
+ALL_METALLIBS = os.environ.get('METAL') == 'all'
 # ... and whole directories of resources the same rules leave out: SpringBoard's Spotlight model manager
 # (PRSModelManager loadCannedModels, in SpotlightServices) makes a URL of each of its canned CoreML models' paths at
 # its start, and with the models left out SpringBoard died of the nil path ("-[NSURL initFileURLWithPath:]: nil string
@@ -283,7 +290,7 @@ def selection(minimal):
             elif rel.startswith('private/var/'):
                 continue
             if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or rel.startswith(KEPT_DIRS) or \
-                    (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
+                    ((METAL or ALL_METALLIBS) and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
                     (METAL and flash_resource(sel, rel)):
                 chosen.append((rel, full))
     for sub, prefix, skip in (('os', 'System/Cryptexes/OS/', ('System/Library/Caches/com.apple.dyld/', 'System/DriverKit/')),
@@ -502,9 +509,52 @@ def default_wallpaper():
     print(f'mkimage26: the default wallpaper is Stripe {identifier}')
 
 
+def plain_speaker():
+    """
+    The IPSW's own phone's correction of its speakers (Library/Audio/Tunings/*/VAD/*_speaker_*.austrip: virtual bass,
+    cross-talk, compressors, speaker protection), but for the volume, is bypassed (PLAIN_SPEAKER=1). It is not for the
+    speakers of a computer that runs QEMU, and an emulated processor is not done with it in time: three quarters of
+    what was played were missing.
+    """
+    changed = 0
+    for path in glob.glob(os.path.join(WORK, 'Library/Audio/Tunings/*/VAD/*_speaker_*.austrip')):
+        with open(path, 'rb') as f:
+            strip = plistlib.load(f)
+        for effects in strip['strips']:
+            for effect in effects['effects']:
+                if effect['unit']['subtype'].to_bytes(4, 'big') not in (b'voli', b'cfrk'):
+                    effect['bypass'] = 1
+        os.remove(path)         # (a hard link to the extracted rootfs: replaced, not written through)
+        with open(path, 'wb') as f:
+            plistlib.dump(strip, f, fmt=plistlib.FMT_BINARY)
+        changed += 1
+    print(f'mkimage26: the speaker plays without corrections ({changed} files)')
+
+
 JB = os.environ.get('JB') or REPO + '/components/tweaks/jb/root/var/jb'
 # what Sileo moves, copies and removes files with as root, from /bin (userland/build.sh's SILEO_BIN)
 SILEO_BIN = ('chmod', 'cp', 'mkdir', 'mv', 'rm')
+
+
+def home_without_widgets():
+    """The home screen a new device starts with, less its widgets (HOME_WIDGETS=0)."""
+    where = os.path.join(WORK, 'System/Library/CoreServices/SpringBoard.app')
+    changed = 0
+    for name in sorted(os.listdir(where)):
+        if not (name.startswith('DefaultIconState') and name.endswith('.plist')):
+            continue
+        path = os.path.join(where, name)
+        with open(path, 'rb') as f:
+            state = plistlib.load(f)
+        today = state.get('today')
+        for page in state.get('iconLists', []) + ([today] if isinstance(today, list) else []):
+            page[:] = [icon for icon in page if not (isinstance(icon, dict) and any(
+                isinstance(e, dict) and e.get('elementType') == 'widget' for e in icon.get('elements', [])))]
+        os.remove(path)                                             # (a hard link to the root file system's)
+        with open(path, 'wb') as f:
+            plistlib.dump(state, f, fmt=plistlib.FMT_BINARY)
+        changed += 1
+    print(f'mkimage26: no widgets on the home screen ({changed} layouts)')
 
 
 def package_prefix():
@@ -692,6 +742,10 @@ def main():
         stock_wallpapers()
         if os.environ.get('WALLPAPER', 'stock') != 'stock':
             default_wallpaper()
+        if os.environ.get('HOME_WIDGETS') == '0':
+            home_without_widgets()
+        if os.environ.get('PLAIN_SPEAKER') == '1':
+            plain_speaker()
     for app in os.environ.get('EXTRA_APPS', '').split():
         app = app.rstrip('/')
         if not os.path.isfile(app + '/Info.plist'):
@@ -744,6 +798,8 @@ def main():
     subprocess.run([sys.executable, APFS, '-z', *shared, '-o', out[0] + '.new', 'System=' + WORK], check=True)
     os.replace(out[0] + '.new', out[0])
     if os.path.getsize(out[0]) > 0xffffffff:
+        if ALL_METALLIBS:
+            return   # (a disk of QEMU's: no such limit)
         if not METAL:
             raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
         # (--metal: an image for the flash, which has no such limit)
