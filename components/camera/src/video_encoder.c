@@ -9,8 +9,9 @@
  * VideoToolbox knows an encoder as a CoreMedia "derived object" (as camera_device.c's are): the base class's functions
  * for its properties, and its own to start, to take a picture and to finish. This one has Apple's inside. That one is
  * started and asked about every property, so that whoever sets one is answered as before; only the pictures of a video go
- * to the computer. The rest stays with Apple's: photographs (HEIC is HEVC as well), pictures with more than 8 bits, and
- * everything where there is no window to a computer or no encoder at its other end -- a phone, too.
+ * to the computer, and those of a photograph (HEIC is HEVC as well: 48 pictures of 512 x 512 for 12 megapixels, each for
+ * itself and with a quality instead of a rate). The rest stays with Apple's: pictures with more than 8 bits, and everything
+ * where there is no window to a computer or no encoder at its other end -- a phone, too.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -69,7 +70,7 @@ static OSStatus (*emit)(void *session, void *frame, OSStatus, uint32_t flags, CM
 
 /* metal-cpu, remote/protocol.h (struct rwr_movie) and remote/client.c */
 struct movie_shape {
-	uint32_t        codec, width, height, rate, bits, key_every, flags, pad;
+	uint32_t        codec, width, height, rate, bits, key_every, flags, quantizer;
 };
 #define MOVIE_VIDEO_RANGE       2u
 #define MOVIE_709               4u
@@ -87,11 +88,12 @@ struct encoder {
 	enum { UNDECIDED, COMPUTER, APPLE } by;
 	void *          movie;
 	CMVideoFormatDescriptionRef format;
-	double          rate, bits, key_every, key_seconds;     /* 0: not said */
+	double          rate, bits, key_every, key_seconds, quality;    /* 0: not said */
 	bool            alone;                  /* each picture for itself */
 	pthread_mutex_t lock;                   /* pictures one after another */
 	uint8_t *       bytes;
 	unsigned        pictures;
+	bool            still;                  /* a photograph's */
 };
 
 static struct encoder *encoder_of(CMBaseObjectRef o) { return derived_storage(o); }
@@ -126,7 +128,9 @@ encoder_finalize(CMBaseObjectRef o)
 
 	if (e->movie != NULL) {
 		movie_destroy(e->movie);
-		say("a video of %u pictures was encoded on the computer", e->pictures);
+		if (!e->still) {
+			say("a video of %u pictures was encoded on the computer", e->pictures);
+		}
 	}
 	if (e->format != NULL) {
 		CFRelease(e->format);
@@ -168,6 +172,7 @@ encoder_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	const struct { CFStringRef key; double *to; } numbers[] = {
 		{ CFSTR("ExpectedFrameRate"), &e->rate }, { CFSTR("AverageBitRate"), &e->bits },
 		{ CFSTR("MaxKeyFrameInterval"), &e->key_every }, { CFSTR("MaxKeyFrameIntervalDuration"), &e->key_seconds },
+		{ CFSTR("Quality"), &e->quality },
 	};
 
 	for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++) {
@@ -243,12 +248,12 @@ decide(struct encoder *e, CVPixelBufferRef picture)
 	}
 
 	e->by = APPLE;
-	/* (a photograph's says no rate) */
-	if (e->rate == 0 || e->alone || (is != '420v' && is != '420f') || (int32_t)shape.width != e->size.width ||
+	e->still = e->alone && e->quality != 0;
+	if ((!e->still && (e->rate == 0 || e->alone)) || (is != '420v' && is != '420f') || (int32_t)shape.width != e->size.width ||
 	    (int32_t)shape.height != e->size.height || !find_computer()) {
 		return;
 	}
-	shape.rate = within(e->rate, 1, 240);
+	shape.rate = within(e->rate != 0 ? e->rate : 30, 1, 240);
 	/* (nothing said: a tenth of a bit for each pixel) */
 	shape.bits = within(e->bits != 0 ? e->bits : 0.1 * shape.width * shape.height * shape.rate, 100e3, 200e6);
 	every = e->key_seconds != 0 ? e->key_seconds * shape.rate : 0;
@@ -256,22 +261,32 @@ decide(struct encoder *e, CVPixelBufferRef picture)
 		every = e->key_every;
 	}
 	shape.key_every = within(every != 0 ? every : shape.rate, 1, 36000);
+	if (e->still) {
+		/* (0.85, the Camera's: 23) */
+		shape.quantizer = within(40.5 - 20 * e->quality, 18, 40);
+		shape.key_every = 1;
+	}
 	shape.flags = (is_601 ? 0 : MOVIE_709) | (is == '420v' ? MOVIE_VIDEO_RANGE : 0);
 	if ((e->bytes = malloc(MOVIE_BYTES)) == NULL) {
 		return;
 	}
 	e->movie = movie_create(&shape, e->bytes, &size, why, sizeof(why));
 	if (e->movie == NULL) {
-		say("a video is encoded by iOS itself, slowly: %s", why);
+		say("a %s is encoded by iOS itself, slowly: %s", e->still ? "photograph" : "video", why);
 		return;
 	}
 	if ((e->format = describe(e->bytes, size)) == NULL) {
-		say("a video is encoded by iOS itself, slowly: the computer's description of it is not taken");
+		say("a %s is encoded by iOS itself, slowly: the computer's description of it is not taken",
+		    e->still ? "photograph" : "video");
 		movie_destroy(e->movie);
 		e->movie = NULL;
 		return;
 	}
 	e->by = COMPUTER;
+	if (e->still) {
+		say("a photograph's %u x %u pieces are encoded on the computer", shape.width, shape.height);
+		return;
+	}
 	say("a video of %u x %u, %u pictures and %.1f Mbit a second, is encoded on the computer", shape.width, shape.height,
 	    shape.rate, shape.bits / 1e6);
 }
@@ -322,6 +337,7 @@ encoder_encode(CMBaseObjectRef o, void *frame, CVPixelBufferRef picture, CMTime 
 		pthread_mutex_unlock(&e->lock);
 		return e->inner_table->derived->encode_frame(e->inner, frame, picture, at, lasts, options, flags);
 	}
+	key |= e->still;
 	if (picture == NULL || CVPixelBufferGetPlaneCount(picture) != 2) {
 		snprintf(why, sizeof(why), "not a picture in two planes");
 	} else if (CVPixelBufferLockBaseAddress(picture, kCVPixelBufferLock_ReadOnly) == 0) {

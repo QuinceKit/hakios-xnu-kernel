@@ -60,6 +60,8 @@ static unsigned level_said;
 static void
 say(const char *format, ...) __printflike(1, 2);
 static void preview_path(void);
+static void live_photo_path(void);
+static void photograph_path(void);
 static void stitcher_render(id self, SEL selector, void *sample_buffer, id input);
 
 static void
@@ -616,6 +618,8 @@ camera_init(void)
 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
 	    (IMP)no_prewarm, NULL);
 	preview_path();
+	live_photo_path();
+	photograph_path();
 	register_hevc_encoder();
 	say("hakios: cameracaptured: the camera is the kernel's (/dev/hakios-camera)\n");
 }
@@ -673,32 +677,37 @@ ivar_read(id self, const char *name, const char *type, void *value, size_t size)
 	return true;
 }
 
+static CVPixelBufferPoolRef
+picture_pool(int width, int height, OSType format)
+{
+	CFMutableDictionaryRef want = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks), surface = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	int numbers[3] = { width, height, (int)format };
+	CFStringRef keys[3] = { kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey };
+	CVPixelBufferPoolRef pool = NULL;
+
+	for (int i = 0; i < 3; i++) {
+		CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &numbers[i]);
+
+		CFDictionarySetValue(want, keys[i], n);
+		CFRelease(n);
+	}
+	CFDictionarySetValue(want, kCVPixelBufferIOSurfacePropertiesKey, surface);
+	(void)CVPixelBufferPoolCreate(NULL, NULL, want, &pool);
+	CFRelease(surface);
+	CFRelease(want);
+	return pool;
+}
+
 static CVPixelBufferRef
 place_buffer(const struct direct_place *p, OSType format)
 {
 	CVPixelBufferRef made = NULL;
 
 	if (place_pool == NULL || memcmp(p, &place_of_pool, sizeof(*p)) != 0 || format != format_of_pool) {
-		CFMutableDictionaryRef want = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
-		    &kCFTypeDictionaryValueCallBacks), surface = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
-		    &kCFTypeDictionaryValueCallBacks);
-		int numbers[3] = { (int)p->canvas_width, (int)p->canvas_height, (int)format };
-		CFStringRef keys[3] = { kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey };
-
-		for (int i = 0; i < 3; i++) {
-			CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &numbers[i]);
-
-			CFDictionarySetValue(want, keys[i], n);
-			CFRelease(n);
-		}
-		CFDictionarySetValue(want, kCVPixelBufferIOSurfacePropertiesKey, surface);
-		if (place_pool != NULL) {
-			CVPixelBufferPoolRelease(place_pool);
-			place_pool = NULL;
-		}
-		(void)CVPixelBufferPoolCreate(NULL, NULL, want, &place_pool);
-		CFRelease(surface);
-		CFRelease(want);
+		CVPixelBufferPoolRelease(place_pool);
+		place_pool = picture_pool((int)p->canvas_width, (int)p->canvas_height, format);
 		place_of_pool = *p;
 		format_of_pool = format;
 	}
@@ -825,17 +834,218 @@ stitcher_render(id self, SEL selector, void *sample_buffer, id input)
 	}
 }
 
+/*
+ * A Live Photo's movie begins before the photograph is asked for: BWIrisStagingNode keeps the last seconds' pictures, each
+ * as a JPEG of the phone's own encoder ("RequireHardwareCodec"), and BWPhotoDecompressorNode makes pictures of them again.
+ * There is no such encoder here (-16994 for every picture): nothing was kept, the node was never "ready to receive
+ * requests", and the photograph waited for its movie and was not saved. A copy of the picture is kept instead.
+ */
+enum { KEPT_MOST = 240 };               /* pictures: what is kept, and on its way to the encoder */
+static pthread_mutex_t kept_lock = PTHREAD_MUTEX_INITIALIZER;
+static CVPixelBufferPoolRef kept_pool;
+static size_t kept_width, kept_height;
+static OSType kept_format;
+
+static CVPixelBufferRef
+kept_buffer(size_t width, size_t height, OSType format)
+{
+	static CFDictionaryRef limit;
+	CVPixelBufferRef made = NULL;
+
+	pthread_mutex_lock(&kept_lock);
+	if (limit == NULL) {
+		int most = KEPT_MOST;
+		CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &most);
+		const void *key = kCVPixelBufferPoolAllocationThresholdKey, *value = n;
+
+		limit = CFDictionaryCreate(NULL, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFRelease(n);
+	}
+	if (kept_pool == NULL || width != kept_width || height != kept_height || format != kept_format) {
+		CVPixelBufferPoolRelease(kept_pool);
+		kept_pool = picture_pool((int)width, (int)height, format);
+		kept_width = width;
+		kept_height = height;
+		kept_format = format;
+		say("hakios: cameracaptured: a Live Photo's pictures, %zux%zu, are kept as they are (no JPEG encoder here)\n", width, height);
+	}
+	if (kept_pool != NULL) {
+		(void)CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL, kept_pool, limit, &made);
+	}
+	pthread_mutex_unlock(&kept_lock);
+	return made;
+}
+
+/* the picture itself, planes and all, of FROM in TO, a buffer of the same size and format */
+static bool
+copy_picture(CVPixelBufferRef from, CVPixelBufferRef to)
+{
+	size_t planes = CVPixelBufferGetPlaneCount(from);
+
+	if (planes == 0 || planes != CVPixelBufferGetPlaneCount(to) ||
+	    CVPixelBufferLockBaseAddress(from, kCVPixelBufferLock_ReadOnly) != 0) {
+		return false;
+	}
+	if (CVPixelBufferLockBaseAddress(to, 0) != 0) {
+		CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
+		return false;
+	}
+	for (size_t p = 0; p < planes; p++) {
+		const uint8_t *in = CVPixelBufferGetBaseAddressOfPlane(from, p);
+		uint8_t *out = CVPixelBufferGetBaseAddressOfPlane(to, p);
+		size_t in_row = CVPixelBufferGetBytesPerRowOfPlane(from, p), out_row = CVPixelBufferGetBytesPerRowOfPlane(to, p);
+		size_t rows = CVPixelBufferGetHeightOfPlane(from, p), row = in_row < out_row ? in_row : out_row;
+
+		for (size_t r = 0; r < rows; r++) {
+			memcpy(out + r * out_row, in + r * in_row, row);
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(to, 0);
+	CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
+	return true;
+}
+
+static CMSampleBufferRef
+keep_sample(__unused id self, __unused SEL selector, CMSampleBufferRef sample)
+{
+	CVPixelBufferRef from = sample != NULL ? CMSampleBufferGetImageBuffer(sample) : NULL, to;
+	CMSampleBufferRef made = NULL;
+
+	if (from == NULL) {
+		return NULL;
+	}
+	to = kept_buffer(CVPixelBufferGetWidth(from), CVPixelBufferGetHeight(from), CVPixelBufferGetPixelFormatType(from));
+	if (to != NULL && copy_picture(from, to)) {
+		made = sample_with_buffer(sample, to);
+	}
+	CVPixelBufferRelease(to);
+	return made;
+}
+
+typedef void (*render_fn)(id, SEL, void *, id);
+static render_fn original_decompressor;
+
+static void
+kept_render(id self, SEL selector, void *sample_buffer, id input)
+{
+	if (sample_buffer != NULL && CMSampleBufferGetImageBuffer(sample_buffer) != NULL) {
+		gnr_render(self, selector, sample_buffer, input);
+	} else {
+		original_decompressor(self, selector, sample_buffer, input);
+	}
+}
+
+/*
+ * A photograph (HEIC) is cut into tiles for the phone's tile encoder, which CMPhoto takes to be there on every device: there
+ * is none here, and each photograph ended with -17102. CMPhoto has an option to have the picture encoded by an ordinary
+ * encoder, the one registered above. The thumbnail in the file has options of its own, inside the picture's: it is made in
+ * the background, and when it fails the whole photograph does, at the next step.
+ */
+static CFDictionaryRef
+whole_picture(id options)
+{
+	CFStringRef *hardware = dlsym(RTLD_DEFAULT, "kCMPhotoCompressionOption_RequireHardwareCodec");
+	CFStringRef *thumbnail = dlsym(RTLD_DEFAULT, "kCMPhotoCompressionOption_IncludeThumbnailWithOptions");
+	CFMutableDictionaryRef all = options != nil && CFGetTypeID((CFTypeRef)options) == CFDictionaryGetTypeID() ?
+	    CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)options) :
+	    CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFTypeRef small = thumbnail != NULL ? CFDictionaryGetValue(all, *thumbnail) : NULL;
+
+	CFDictionarySetValue(all, CFSTR("UseVTCompression"), kCFBooleanTrue);
+	if (hardware != NULL) {
+		CFDictionaryRemoveValue(all, *hardware);
+	}
+	if (small != NULL && CFGetTypeID(small) == CFDictionaryGetTypeID()) {
+		CFDictionaryRef its = whole_picture((id)small);
+
+		CFDictionarySetValue(all, *thumbnail, its);
+		CFRelease(its);
+	}
+	return all;
+}
+
+typedef int (*main_image_fn)(id, SEL, void *, id, id, long long *);
+typedef int (*aux_image_fn)(id, SEL, void *, int, void *, id, long long, long long *);
+typedef int (*thumbnail_fn)(id, SEL, void *, id, long long);
+static main_image_fn original_main_image;
+static aux_image_fn original_aux_image;
+static thumbnail_fn original_thumbnail;
+
+static int
+add_main_image(id self, SEL selector, void *picture, id metadata, id options, long long *handle)
+{
+	CFDictionaryRef whole = whole_picture(options);
+	int status = original_main_image(self, selector, picture, metadata, (id)whole, handle);
+
+	CFRelease(whole);
+	return status;
+}
+
+static int
+add_aux_image(id self, SEL selector, void *picture, int type, void *metadata, id options, long long parent, long long *handle)
+{
+	CFDictionaryRef whole = whole_picture(options);
+	int status = original_aux_image(self, selector, picture, type, metadata, (id)whole, parent, handle);
+
+	CFRelease(whole);
+	return status;
+}
+
+static int
+add_thumbnail(id self, SEL selector, void *picture, id options, long long parent)
+{
+	CFDictionaryRef whole = whole_picture(options);
+	int status = original_thumbnail(self, selector, picture, (id)whole, parent);
+
+	CFRelease(whole);
+	return status;
+}
+
+static void
+photograph_path(void)
+{
+	IMP was;
+
+	if (replace("BWCMPhotoEncoderManager", "addMainImage:metadata:options:imageHandleOut:", "i@:^{}@@^q", (IMP)add_main_image,
+	    &was)) {
+		original_main_image = (main_image_fn)was;
+	}
+	if (replace("BWCMPhotoEncoderManager", "addAuxImage:type:auxImageMetadata:options:parentImageHandle:auxImageHandleOut:",
+	    "i@:^{}i^{}@q^q", (IMP)add_aux_image, &was)) {
+		original_aux_image = (aux_image_fn)was;
+	}
+	if (replace("BWCMPhotoEncoderManager", "addThumbnailImage:options:parentImageHandle:", "i@:^{}@q", (IMP)add_thumbnail,
+	    &was)) {
+		original_thumbnail = (thumbnail_fn)was;
+	}
+}
+
+static void
+live_photo_path(void)
+{
+	IMP was;
+
+	/* (the one without the other would give a decompressor pictures, or a movie JPEGs) */
+	if (replace("BWPhotoDecompressorNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)kept_render, &was)) {
+		original_decompressor = (render_fn)was;
+		replace("BWIntermediateJPEGCompressor", "newJPEGSampleBufferFromUncompressedSampleBuffer:", "^{}@:^{}",
+		    (IMP)keep_sample, NULL);
+	}
+}
+
 static void
 set_crop_mode(id self, SEL sel, int mode)
 {
 	static int told;
+	id name = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("name"));
 
 	if (mode == 1 && !told) {
 		told = 1;
 		say("hakios: cameracaptured: a pixel transfer's crop mode 1 (the buffer's FinalCropRect) taken as 0\n");
 	}
 	original_set_crop_mode(self, sel, mode == 1 ? 0 : mode);
-	if (mode == 1) {
+	/* (a movie's, "Movie File Zoomer", is not turned: the file says how it was held) */
+	if (mode == 1 && name != nil && CFEqual((CFStringRef)name, CFSTR("Preview Scaler"))) {
 		SEL rotate = sel_registerName("setRotationDegrees:");
 		int degrees = stitcher_rotation >= 0 ? stitcher_rotation : 90;
 

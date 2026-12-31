@@ -449,6 +449,17 @@ apples_own(void)
 }
 
 static void photograph(void) { begin(); apples_own(); }
+static void
+still(void)
+{
+	begin();
+	v->base->set_property(o, "AllowTemporalCompression", kCFBooleanFalse);
+	set("Quality", 0.85);
+	/* (each for itself, with a quantizer instead of a rate) */
+	CHECK(encode(0, NULL) == 0 && encode(20, NULL) == 0 && emitted == 2 && got.sync && inner_frames == 0);
+	CHECK(shape_[5] == 1 && shape_[7] == 23);
+	end();
+}
 static void each_alone(void) { begin(); set("ExpectedFrameRate", 30); v->base->set_property(o, "AllowTemporalCompression", kCFBooleanFalse); apples_own(); }
 static void ten_bits(void) { begin(); set("ExpectedFrameRate", 30); picture->pixels = 'x420'; apples_own(); }
 static void other_size(void) { begin(); set("ExpectedFrameRate", 30); picture->width = 1280; apples_own(); }
@@ -481,7 +492,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } all[] = {
-		{ "video", video }, { "photograph", photograph }, { "each_alone", each_alone }, { "ten_bits", ten_bits },
+		{ "video", video }, { "photograph", photograph }, { "still", still }, { "each_alone", each_alone }, { "ten_bits", ten_bits },
 		{ "other_size", other_size }, { "no_window", no_window }, { "refused", refused }, { "nothing_said", nothing_said },
 		{ "another_ios", another_ios },
 	};
