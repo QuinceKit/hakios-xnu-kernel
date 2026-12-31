@@ -93,7 +93,7 @@ typedef struct {
 } mach_timebase_info_data_t;
 
 #define CF_MAGIC                0x43464f42      /* (a block, or anything else not made here, has none: never counted) */
-enum { T_STRING = 1, T_NUMBER, T_BOOLEAN, T_DICTIONARY, T_ARRAY, T_SET, T_POOL, T_PIXEL_BUFFER, T_CLOCK, T_OTHER, T_DERIVED };
+enum { T_STRING = 1, T_NUMBER, T_BOOLEAN, T_DICTIONARY, T_ARRAY, T_SET, T_POOL, T_PIXEL_BUFFER, T_CLOCK, T_OTHER, T_DERIVED, T_NULL };
 
 struct cf {
 	uint32_t        magic;
@@ -220,6 +220,7 @@ static CFTypeID CFNumberGetTypeID(void) { return T_NUMBER; }
 static CFTypeID CFBooleanGetTypeID(void) { return T_BOOLEAN; }
 static CFTypeID CFDictionaryGetTypeID(void) { return T_DICTIONARY; }
 static CFTypeID CFArrayGetTypeID(void) { return T_ARRAY; }
+static CFTypeID CFNullGetTypeID(void) { return T_NULL; }
 static CFTypeID CVPixelBufferPoolGetTypeID(void) { return T_POOL; }
 static CFTypeID CFGetTypeID(CFTypeRef p) { return counted_object(p) ? ((const struct cf *)p)->type : 0; }
 static Boolean CFBooleanGetValue(CFBooleanRef b) { return b->number != 0; }
@@ -997,6 +998,33 @@ scenario_frames(void)
 	CHECK(outstanding == 0, "nothing the files allocated is left: %ld", outstanding);
 }
 
+/* The graph takes its handler away with a null object while frames come, as Camera.app does when it closes: nobody is
+ * called from then on (the null object was, once), and the stream goes on. */
+static void
+scenario_handler_taken_away(void)
+{
+	struct cf *null = cf_new(T_NULL);
+	CFTypeRef value = null;
+	CFDictionaryRef none = CFDictionaryCreate(NULL, (const void *[]){ CFSTR("PixelBufferHandler") }, &value, 1, NULL, NULL);
+	unsigned given;
+
+	device_make();
+	preview_configure(stream_back);
+	CHECK(stream_start(stream_back) == 0, "the stream starts");
+	want_pictures = 5;
+	CHECK(wait_for(enough_pictures, 20000), "pictures given: %u", pictures);
+	set_one(stream_back, "VideoOutputHandlers", "PrimaryScaler", none);
+	usleep(100000);                 /* (one may be on its way) */
+	given = pictures;
+	usleep(300000);
+	CHECK(pictures == given, "no picture for a handler taken away: %u", pictures - given);
+	CHECK(!worker_ended(), "the stream goes on");
+	CHECK(stream_stop(stream_back) == 0, "the stream stops");
+	CFRelease(none);
+	CFRelease(null);
+	device_end();
+}
+
 /* writes a camera tuning of the smallest kind (one light, one colour temperature: components/camera/tools/camtuning.py) */
 static void
 tuning_write(const char *path)
@@ -1249,6 +1277,7 @@ static const struct {
 	{ "direct_render", scenario_direct_render },
 	{ "phone_formats", scenario_phone_formats },
 	{ "frames", scenario_frames },
+	{ "handler_taken_away", scenario_handler_taken_away },
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },
 	{ "fault_is_final", scenario_fault_is_final },
 	{ "floats_from_the_graph", scenario_floats_from_the_graph },

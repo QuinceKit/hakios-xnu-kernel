@@ -891,7 +891,8 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				if (out->handler != NULL) {
 					CFRelease(out->handler);
 				}
-				out->handler = h != NULL ? (void *)CFRetain(h) : NULL;
+				/* (a handler is taken away by a null object in its place, which is nothing to call) */
+				out->handler = h != NULL && CFGetTypeID(h) != CFNullGetTypeID() ? (void *)CFRetain(h) : NULL;
 			}
 		}
 		free(keys);
