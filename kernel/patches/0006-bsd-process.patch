@@ -788,7 +788,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	 */
 +	if (!may_manage) {
 +		posix_cred_t pcred = posix_cred_get(mycred);
-+
+ 
+-	persona_put(persona);
 +		if ((px_persona->pspi_flags & POSIX_SPAWN_PERSONA_UID) && px_persona->pspi_uid != pcred->cr_ruid &&
 +		    px_persona->pspi_uid != pcred->cr_uid && px_persona->pspi_uid != pcred->cr_svuid) {
 +			error = EPERM;
@@ -808,8 +809,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			}
 +		}
 +	}
- 
--	persona_put(persona);
++
 +	if (persona) {
 +		persona_put(persona);
 +	}
@@ -1012,13 +1012,13 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7016,145 @@ bad:
+@@ -6724,16 +7016,164 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
 +/*
 + * Bring-up aid: the sysctl kern.exec_inject holds "LIBRARY NAME NAME ..."; every program
-+ * whose file name is one of the NAMEs is started with DYLD_INSERT_LIBRARIES=LIBRARY in its
++ * whose file name is one of the NAMEs, or which is in a folder given as "/FOLDER/", is started with DYLD_INSERT_LIBRARIES=LIBRARY in its
 + * environment, so that dyld loads our library into it. Several such groups may follow each
 + * other, separated by ";". A program named in more than one group gets every one of those
 + * libraries, joined with ":" in the one DYLD_INSERT_LIBRARIES, so SpringBoard can carry both
@@ -1031,6 +1031,25 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +static char exec_inject_conf[4096];
 +SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
 +    "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
++
++/* WORD, which ends with "/", is a folder that holds the program: how the applications of one folder are all named */
++static bool
++exec_inject_folder(const struct image_params *imgp, const char *word, size_t length)
++{
++	const char *path = imgp->ip_ndp->ni_cnd.cn_pnbuf;
++
++	if (length < 2 || word[0] != '/' || word[length - 1] != '/' || path == NULL) {
++		return false;
++	}
++	/* /var is a link to private/var: once it was followed, the path starts with the link's text, without a "/" */
++	if (*path == '/') {
++		path++;
++	}
++	if (strncmp(path, "private/", 8) == 0) {
++		path += 8;
++	}
++	return strncmp(path, word + 1, length - 1) == 0;
++}
 +
 +static bool
 +exec_inject_env(struct image_params *imgp, char *env, size_t size)
@@ -1064,8 +1083,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			while (*p != 0 && *p != ' ' && *p != ';') {
 +				p++;
 +			}
-+			if (!matched && (size_t)(p - word) == namelen && namelen != 0 && liblen != 0 &&
-+			    strncmp(word, name, namelen) == 0) {
++			if (!matched && liblen != 0 && (((size_t)(p - word) == namelen && namelen != 0 &&
++			    strncmp(word, name, namelen) == 0) || exec_inject_folder(imgp, word, (size_t)(p - word)))) {
 +				matched = true;         /* this group names this program; its library is added once */
 +			}
 +		}
@@ -1158,7 +1177,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7318,114 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7337,114 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1273,7 +1292,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8318,33 @@ handle_mac_transition:
+@@ -7789,11 +8337,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1312,7 +1331,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9318,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9337,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
