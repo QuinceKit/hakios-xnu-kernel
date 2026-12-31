@@ -143,6 +143,13 @@ KEPT_DIRS = ('System/Library/PrivateFrameworks/SpotlightResources.framework/Requ
              # categories with "Feature is disabled or unavailable" (Code=7), duetexpertd retrieves "no valid category
              # mappings", and SpringBoard's App Library gets a nil category map: its folders stay empty (Pixel 7 Pro, ic15).
              'System/Library/PreinstalledAssetsV2/RequiredByOs/com_apple_MobileAsset_ContextKit/',
+             # the voices apps speak with (AVSpeechSynthesizer; 130 MB for every language) and the rules for pronouncing
+             # words: iOS lists the voices either way, and without the files its voice engine (MauiAUSP) ended at a nil
+             # path each time it was started, some 30 times for one sentence, and nothing was heard.
+             'System/Library/PrivateFrameworks/TextToSpeech.framework/',
+             'System/Library/PrivateFrameworks/TextToSpeechMauiSupport.framework/TTSResources/',
+             'System/Library/PrivateFrameworks/TextToSpeechKonaSupport.framework/',
+             'System/Library/PrivateFrameworks/MacinTalk.framework/',
              # the ringtones and alert tones (44 MB): Settings lists them by name, and without the files plays nothing
              'Library/Ringtones/')
 # --metal is the image for the flash, with 8.4 GB of room (SYSTEM_END) rather than a RAM disk's: there the frameworks'
