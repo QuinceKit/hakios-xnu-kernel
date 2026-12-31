@@ -123,6 +123,7 @@ side to see it by.
 | `bsd/dev/board/torch.c` | The flash LED module of a PM8350C. | `torch-pm8350c` / `torch=` | part; the arbiter and where the module is on the PMICs' bus are data (`spmi { }`, `torch { }`) |
 | `bsd/dev/board/camera.c` | cameras on an SM7325 as the board's `camera { }` wires them: sensors (four chips known), CSI, ISP. | `camera-sm7325` / `cam=` | part; each sensor's wiring and supplies, and which is Darwin's back and front camera, are data (`camera { }`), as are where the camera's clocks are in its clock controller and how its PLLs are configured (the SoC file's `camera { }`) |
 | `bsd/dev/board/virtio_sound.c` | QEMU's sound device as the sink. | QEMU only | any (QEMU) |
+| `bsd/dev/board/virtual_camera.c` | `/dev/hakios-camera` with frames a program of the host writes into the memory shared with it (`include/board/virtual_camera.h`), a back camera and a front one. | QEMU only / `camera_virtual=` | any (QEMU) |
 
 ## Wi-Fi, network
 

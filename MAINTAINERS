@@ -306,9 +306,15 @@ F:	tools/qemu-root.sh
 F:	tools/qemu/
 F:	tools/qemu-init/
 F:	drivers/board/virtio.h
+F:	drivers/iokit/HakiosHostGPU.cpp
 F:	drivers/board/virtio_blk.c
 F:	drivers/board/virtio_net.c
+F:	drivers/board/dns_refuse.h
 F:	drivers/board/virtio_sound.c
+F:	drivers/board/virtual_camera.c
+F:	include/board/virtual_camera.h
+T:	workbench/virtual_camera_test.c
+T:	workbench/dns_refuse_test.c
 T:	workbench/qemu_boot_test.sh (with a kernel: make qemu)
 T:	workbench/qemu_smp_test.sh (with a kernel: make qemu)
 T:	workbench/qemu_helpers_test.py

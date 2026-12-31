@@ -161,7 +161,7 @@ equivalents and re-signs the pages.
 
 | Path | Contents |
 | --- | --- |
-| `darwin/userland/inject_*.c` | Libraries inserted into single processes by the kernel (`kern.exec_inject`): display-mode completion and panel power, brightness, the first wallpaper, the status bar's clock. Each checks the method it replaces and leaves it alone if it is not what it expects. |
+| `darwin/userland/inject_*.c` | Libraries inserted into single processes by the kernel (`kern.exec_inject`): display-mode completion and panel power, brightness, the first wallpaper, the status bar's clock, an assertion of the software renderer that ended the window server. Each checks the method it replaces and leaves it alone if it is not what it expects. |
 | `darwin/userland/*.sh` | Build those libraries and the small root image. |
 | `darwin/tools/` | `pacstrip`, the system image builder (`mkimage26.py`), the FIPS self-test fix, the RAM budget tools, the boot tool (`boot26.py`). |
 | `userland/` | The earlier generation's user-space sources that are still used or still being ported: `init`, the audio plug-in, the Metal device, the AIR-to-NIR shader compiler for Mesa, the APFS image tools. |
