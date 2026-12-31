@@ -35,9 +35,10 @@ typedef struct { CMTime duration, presentationTimeStamp, decodeTimeStamp; } CMSa
 
 struct thing {
 	int refs;
-	enum { NUMBER = 1, BOOLEAN, DICTIONARY, PICTURE, FORMAT, BLOCK, SAMPLE, OBJECT } is;
+	enum { NUMBER = 1, BOOLEAN, DICTIONARY, ARRAY, PICTURE, FORMAT, BLOCK, SAMPLE, OBJECT } is;
 	double number;
 	const void *keys[16], *values[16];
+	bool owns;                      /* its values are retained */
 	OSType pixels;
 	int width, height, locks;
 	uint8_t bytes[64];
@@ -74,6 +75,9 @@ CFRelease(const void *o)
 	if (t->is == OBJECT) {
 		finalize(t);
 	}
+	if (t->owns) {
+		for (int i = 0; i < 16 && t->values[i] != NULL; i++) { CFRelease(t->values[i]); }
+	}
 	if (t->block != NULL) { CFRelease(t->block); }
 	if (t->about != NULL) { CFRelease(t->about); }
 	if (t->format != NULL) { CFRelease(t->format); }
@@ -92,6 +96,31 @@ static Boolean CFEqual(const void *a, const void *b) { return a == b || strcmp(a
 static CFTypeID CFGetTypeID(const void *o) { return ((const struct thing *)o)->is; }
 static CFTypeID CFNumberGetTypeID(void) { return NUMBER; }
 static Boolean CFNumberGetValue(const void *n, int type, void *to) { (void)type; *(double *)to = ((const struct thing *)n)->number; return 1; }
+#define kCFNumberSInt32Type     3
+static CFNumberRef
+CFNumberCreate(CFAllocatorRef a, int type, const void *from)
+{
+	struct thing *t = make(NUMBER);
+
+	(void)a;
+	CHECK(type == kCFNumberSInt32Type);
+	t->number = *(const int32_t *)from;
+	return t;
+}
+#define CFArrayCreate(a, values, n, callbacks)  array(values, n)
+static CFArrayRef
+array(const void **values, CFIndex n)
+{
+	struct thing *t = make(ARRAY);
+
+	for (CFIndex i = 0; i < n; i++) {
+		t->values[i] = values[i];
+		((struct thing *)values[i])->refs++;
+	}
+	t->owns = true;
+	t->size = (size_t)n;
+	return t;
+}
 static CFIndex CFArrayGetCount(const void *a) { (void)a; return 1; }
 static const void *CFArrayGetValueAtIndex(const void *a, CFIndex i) { (void)i; return a; }
 
@@ -118,6 +147,18 @@ CFDictionarySetValue(struct thing *t, const void *key, const void *value)
 	}
 	t->keys[i] = key;
 	t->values[i] = value;
+	if (t->owns) {
+		((struct thing *)value)->refs++;
+	}
+}
+#define CFDictionaryCreateMutable(a, n, kc, vc) owner()
+static struct thing *
+owner(void)
+{
+	struct thing *t = make(DICTIONARY);
+
+	t->owns = true;
+	return t;
 }
 #define CFMutableDictionaryRef struct thing *
 #define CFDictionaryCreate(a, k, v, n, kc, vc)  ((const void *)make(DICTIONARY))
@@ -163,7 +204,48 @@ CVBufferCopyAttachment(CVPixelBufferRef p, CFStringRef key, void *mode)
 static OSType CVPixelBufferGetPixelFormatType(CVPixelBufferRef p) { return p->pixels; }
 static size_t CVPixelBufferGetWidth(CVPixelBufferRef p) { return p->width; }
 static size_t CVPixelBufferGetHeight(CVPixelBufferRef p) { return p->height; }
-static size_t CVPixelBufferGetPlaneCount(CVPixelBufferRef p) { (void)p; return 2; }
+#define kCVPixelFormatType_32BGRA 'BGRA'
+#define kCVPixelBufferPixelFormatTypeKey "Formats"
+#define kCVPixelBufferIOSurfacePropertiesKey "Surface"
+#define kCVPixelBufferWidthKey "Width"
+#define kCVPixelBufferHeightKey "Height"
+#define kCVPixelBufferBytesPerRowAlignmentKey "RowAlignment"
+#define kCVPixelBufferPlaneAlignmentKey "PlaneAlignment"
+#define kCVPixelBufferExtendedPixelsRightKey "Right"
+#define kCVPixelBufferExtendedPixelsBottomKey "Bottom"
+static size_t CVPixelBufferGetPlaneCount(CVPixelBufferRef p) { return p->pixels == 'BGRA' ? 0 : 2; }
+static size_t CVPixelBufferGetBytesPerRow(CVPixelBufferRef p) { return (size_t)p->width * 4 + 52; }
+static void *CVPixelBufferGetBaseAddress(CVPixelBufferRef p) { return p->bytes; }
+static CVPixelBufferRef CVPixelBufferRetain(CVPixelBufferRef p) { p->refs++; return p; }
+static void CVPixelBufferRelease(CVPixelBufferRef p) { if (p != NULL) { CFRelease(p); } }
+static double number_in(const void *d, const char *key) { const struct thing *n = CFDictionaryGetValue(d, key); return n != NULL ? n->number : -1; }
+/* (the format, first or later, and the size: pixels beyond the edges no picture here has) */
+static Boolean
+CVPixelBufferIsCompatibleWithAttributes(CVPixelBufferRef p, CFDictionaryRef d)
+{
+	const struct thing *formats = CFDictionaryGetValue(d, "Formats");
+	bool is = false;
+
+	for (size_t i = 0; i < formats->size; i++) {
+		is |= ((const struct thing *)formats->values[i])->number == p->pixels;
+	}
+	return is && number_in(d, "Width") == p->width && number_in(d, "Height") == p->height && number_in(d, "Bottom") <= 0;
+}
+static int no_memory;
+static int
+CVPixelBufferCreate(const void *a, size_t w, size_t h, OSType format, CFDictionaryRef d, CVPixelBufferRef *out)
+{
+	(void)a;
+	CHECK(number_in(d, "Width") == (double)w && number_in(d, "Height") == (double)h);
+	if (no_memory) {
+		return -1;
+	}
+	*out = make(PICTURE);
+	(*out)->pixels = format;
+	(*out)->width = (int)w;
+	(*out)->height = (int)h;
+	return 0;
+}
 static int CVPixelBufferLockBaseAddress(CVPixelBufferRef p, uint64_t f) { (void)f; p->locks++; return 0; }
 static int CVPixelBufferUnlockBaseAddress(CVPixelBufferRef p, uint64_t f) { (void)f; p->locks--; return 0; }
 static void *CVPixelBufferGetBaseAddressOfPlane(CVPixelBufferRef p, size_t n) { return p->bytes + 32 * n; }
@@ -232,7 +314,9 @@ static CFArrayRef CMSampleBufferGetSampleAttachmentsArray(CMSampleBufferRef s, B
 
 /* ---- the computer's encoder ---- */
 
-static int movies, sent, refuse, lose;
+#define MOVIE_BGRA_ 0x100u
+
+static int movies, sent, refuse, lose, sent_bgra, no_bgra;
 static uint32_t shape_[8];
 static bool forced;
 
@@ -242,7 +326,8 @@ rwa_movie_create(const void *shape, uint8_t *sets, size_t *size, char *why, size
 	static const uint8_t three[] = { 0, 0, 0, 2, 0x40, 1, 0, 0, 0, 3, 0x42, 1, 2, 0, 0, 0, 1, 0x44 };
 
 	memcpy(shape_, shape, sizeof(shape_));
-	if (refuse) {
+	/* (an older one: the codec is none it knows) */
+	if (refuse || (no_bgra && shape_[0] > 1)) {
 		snprintf(why, n, "no encoder");
 		return NULL;
 	}
@@ -267,6 +352,20 @@ rwa_movie_picture(void *m, unsigned w, unsigned h, const void *y, size_t yr, con
 	memset(out, 0x26, 9);
 	*size = 9;
 	sent++;
+	return 0;
+}
+static int
+rwa_movie_bgra(void *m, unsigned w, unsigned h, const void *pixels, size_t row, bool *key, uint8_t *out, size_t *size, char *why,
+    size_t n)
+{
+	CHECK(m == &movies && w == 1920 && h == 1080 && row == 1920 * 4 + 52 && pixels != NULL && shape_[0] >= MOVIE_BGRA_);
+	CHECK(*size == 1 << 20);
+	(void)why; (void)n;
+	*key = *key || sent == 0;
+	memset(out, 0x26, 9);
+	*size = 9;
+	sent++;
+	sent_bgra++;
 	return 0;
 }
 static void rwa_movie_destroy(void *m) { CHECK(m == &movies); movies--; }
@@ -312,6 +411,31 @@ emitted_frame(void *session, void *frame, OSStatus rc, uint32_t flags, CMSampleB
 	return emit_status;
 }
 
+/* what the session was told last that its encoder takes, and how often */
+static const struct thing *told_;
+static int tellings, transfers;
+static bool old_driver;
+static OSStatus
+session_told(void *session, CFDictionaryRef d)
+{
+	CHECK(session == (void *)0x5e55 && d != NULL);
+	if (told_ != NULL) {
+		CFRelease(told_);
+	}
+	told_ = d;
+	((struct thing *)d)->refs++;
+	tellings++;
+	return 0;
+}
+static OSStatus transfer_made(CFAllocatorRef a, CFTypeRef *out) { (void)a; *out = make(NUMBER); return 0; }
+static OSStatus
+transferred(CFTypeRef t, CVPixelBufferRef from, CVPixelBufferRef to)
+{
+	CHECK(t != NULL && from->width == to->width && from->height == to->height);
+	transfers++;
+	return 0;
+}
+
 static OSStatus in_invalidate(CMBaseObjectRef o) { (void)o; inner_invalid++; return 0; }
 static OSStatus in_copy(CMBaseObjectRef o, CFStringRef k, CFAllocatorRef a, void *v) { (void)o; (void)a; *(const void **)v = k; return 0; }
 static OSStatus in_set(CMBaseObjectRef o, CFStringRef k, CFTypeRef v) { (void)o; (void)k; (void)v; inner_sets++; return -12900; }
@@ -325,7 +449,8 @@ in_start(CMBaseObjectRef o, void *s, CMVideoDimensions d, CFDictionaryRef x)
 static OSStatus
 in_encode(CMBaseObjectRef o, void *f, CVPixelBufferRef p, CMTime a, CMTime b, CFDictionaryRef x, uint32_t *fl)
 {
-	(void)o; (void)f; (void)p; (void)a; (void)b; (void)x; (void)fl;
+	CHECK(p->pixels != 'BGRA');
+	(void)o; (void)f; (void)a; (void)b; (void)x; (void)fl;
 	inner_frames++;
 	return 0;
 }
@@ -342,7 +467,7 @@ in_supported(CMBaseObjectRef o, CFDictionaryRef *d)
 	return 0;
 }
 static const struct base_class in_base = { 1, 8, NULL, in_invalidate, NULL, NULL, in_copy, in_set, NULL, NULL, NULL };
-static struct encoder_class in_derived = { 3, in_start, in_encode, in_complete, in_supported, { NULL } };
+static struct encoder_class in_derived = { 3, in_start, in_encode, in_complete, in_supported, { NULL }, NULL, { NULL } };
 static const struct vtable in_table = { NULL, &in_base, &in_derived };
 
 static OSStatus
@@ -381,9 +506,14 @@ find(void *library, const char *name)
 		{ "CMBaseObjectGetVTable", (void *)table_of }, { "VTVideoEncoderGetClassID", (void *)class_id },
 		{ "VTEncoderSessionEmitEncodedFrame", (void *)emitted_frame }, { "rwa_movie_create", (void *)rwa_movie_create },
 		{ "rwa_movie_picture", (void *)rwa_movie_picture }, { "rwa_movie_destroy", (void *)rwa_movie_destroy },
+		{ "rwa_movie_bgra", (void *)rwa_movie_bgra }, { "VTEncoderSessionSetPixelBufferAttributes", (void *)session_told },
+		{ "VTPixelTransferSessionCreate", (void *)transfer_made }, { "VTPixelTransferSessionTransferImage", (void *)transferred },
 	};
 
 	(void)library;
+	if (old_driver && strcmp(name, "rwa_movie_bgra") == 0) {
+		return NULL;
+	}
 	for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
 		if (strcmp(all[i].name, name) == 0) {
 			return all[i].is;
@@ -440,6 +570,9 @@ end(void)
 	CHECK(v->base->invalidate(o) == 0 && inner_invalid == 1);
 	CFRelease(o);
 	CHECK(movies == 0);
+	if (told_ != NULL) {
+		CFRelease(told_);
+	}
 	CHECK(living == 0);
 }
 
@@ -543,6 +676,149 @@ h264_each_alone(void)
 	end();
 }
 
+/* ---- BGRA: h264 as VideoToolbox has it, prepared after the properties and before the first picture ---- */
+
+static double
+format_told(size_t i)
+{
+	const struct thing *f = CFDictionaryGetValue(told_, "Formats");
+
+	return i < f->size ? ((const struct thing *)f->values[i])->number : 0;
+}
+
+static void
+prepared(void)
+{
+	/* (VideoToolbox looks for it 0x38 bytes into the class, and at 0xa8 for one that takes several layers) */
+	CHECK((const char *)&v->derived->prepare - (const char *)v->derived == 0x38);
+	CHECK(sizeof(*v->derived) == 0xb0 && v->derived->more[13] == NULL);
+	CHECK(v->derived->prepare(o) == 0);
+}
+
+static void
+told_bgra(void)
+{
+	CHECK(tellings == 1 && format_told(0) == '420v' && format_told(1) == '420f' && format_told(2) == 'BGRA');
+	CHECK(number_in(told_, "Width") == 1920 && number_in(told_, "Height") == 1080 && number_in(told_, "Bottom") == -1);
+	CHECK(CFDictionaryGetValue(told_, "Surface") != NULL);
+}
+
+static void
+bgra(void)
+{
+	kind = 'avc1';
+	begin();
+	prepared();
+	told_bgra();
+	picture->pixels = 'BGRA';
+	CHECK(encode(0, NULL) == 0 && encode(20, NULL) == 0 && emitted == 2 && sent_bgra == 2 && transfers == 0 && inner_frames == 0);
+	/* (marked as the planes VideoToolbox would have made: video range, and 709 where nothing is said) */
+	CHECK(shape_[0] == (MOVIE_H264 | MOVIE_BGRA) && shape_[6] == (MOVIE_709 | MOVIE_VIDEO_RANGE));
+	/* a picture in planes goes on as before, one of another size does not */
+	picture->pixels = '420v';
+	CHECK(encode(40, NULL) == 0 && sent == 3 && sent_bgra == 2);
+	picture->pixels = 'BGRA';
+	picture->height = 1078;
+	CHECK(encode(60, NULL) == ERR_MALFUNCTION && sent == 3);
+	CHECK(tellings == 1);
+	end();
+}
+
+static void
+bgra_601(void)
+{
+	kind = 'avc1';
+	begin();
+	prepared();
+	picture->pixels = 'BGRA';
+	CFDictionarySetValue(picture, "Matrix", kCVImageBufferYCbCrMatrix_ITU_R_601_4);
+	CHECK(encode(0, NULL) == 0 && sent_bgra == 1 && shape_[6] == MOVIE_VIDEO_RANGE);
+	end();
+}
+
+/* what Apple's own takes is said again, and pictures already on their way are turned here */
+static void
+told_apples(void)
+{
+	CHECK(tellings == 2 && format_told(0) == '420v' && format_told(1) == '420f' && format_told(2) == 0);
+	CHECK(number_in(told_, "Bottom") == 8 && number_in(told_, "Right") == 0 && number_in(told_, "PlaneAlignment") == 64);
+}
+
+static void
+bgra_old_computer(void)
+{
+	kind = 'avc1';
+	no_bgra = 1;
+	begin();
+	prepared();
+	picture->pixels = 'BGRA';
+	CHECK(encode(0, NULL) == 0 && encode(20, NULL) == 0 && emitted == 2 && sent == 2 && sent_bgra == 0 && inner_frames == 0);
+	CHECK(transfers == 3 && shape_[0] == MOVIE_H264 && shape_[6] == (MOVIE_709 | MOVIE_VIDEO_RANGE));
+	told_apples();
+	no_memory = 1;
+	CHECK(encode(40, NULL) == ERR_MALFUNCTION && sent == 2);
+	end();
+}
+
+static void
+bgra_no_computer(void)
+{
+	kind = 'avc1';
+	refuse = 1;
+	begin();
+	prepared();
+	picture->pixels = 'BGRA';
+	/* (Apple's is given planes: in_encode) */
+	CHECK(encode(0, NULL) == 0 && encode(20, NULL) == 0 && inner_frames == 2 && sent == 0 && transfers == 3);
+	told_apples();
+	end();
+}
+
+static void
+bgra_old_driver(void)
+{
+	kind = 'avc1';
+	old_driver = true;
+	begin();
+	prepared();
+	CHECK(tellings == 0 && encode(0, NULL) == 0 && sent == 1 && shape_[0] == MOVIE_H264);
+	end();
+}
+
+static void
+bgra_no_window(void)
+{
+	kind = 'avc1';
+	window = false;
+	begin();
+	prepared();
+	CHECK(tellings == 0);
+	apples_own();
+}
+
+/* HEVC: only a video, and only of the profile with 8 bits */
+static void
+bgra_hevc(void)
+{
+	begin();
+	prepared();
+	v->base->set_property(o, "ProfileLevel", "HEVC_Main_AutoLevel");
+	prepared();
+	set("ExpectedFrameRate", 30);
+	v->base->set_property(o, "ProfileLevel", "HEVC_Main10_AutoLevel");
+	prepared();
+	v->base->set_property(o, "ProfileLevel", "HEVC_Main_AutoLevel");
+	v->base->set_property(o, "AllowTemporalCompression", kCFBooleanFalse);
+	prepared();
+	CHECK(tellings == 0);
+	v->base->set_property(o, "AllowTemporalCompression", kCFBooleanTrue);
+	prepared();
+	CHECK(tellings == 1 && format_told(0) == '420f' && format_told(1) == '420v' && format_told(2) == 'BGRA');
+	picture->pixels = 'BGRA';
+	CHECK(encode(0, NULL) == 0 && sent_bgra == 1 && shape_[0] == MOVIE_BGRA && shape_[6] == MOVIE_709);
+	end();
+}
+
 static void
 another_ios(void)
 {
@@ -561,6 +837,8 @@ main(int argc, char **argv)
 		{ "video", video }, { "photograph", photograph }, { "still", still }, { "each_alone", each_alone }, { "ten_bits", ten_bits },
 		{ "other_size", other_size }, { "no_window", no_window }, { "refused", refused }, { "nothing_said", nothing_said },
 		{ "h264", h264 }, { "h264_each_alone", h264_each_alone }, { "another_ios", another_ios },
+		{ "bgra", bgra }, { "bgra_601", bgra_601 }, { "bgra_old_computer", bgra_old_computer }, { "bgra_no_computer", bgra_no_computer },
+		{ "bgra_old_driver", bgra_old_driver }, { "bgra_no_window", bgra_no_window }, { "bgra_hevc", bgra_hevc },
 	};
 
 	for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {

@@ -12,6 +12,10 @@
  * to the computer, and those of a photograph (HEIC is HEVC as well: 48 pictures of 512 x 512 for 12 megapixels, each for
  * itself and with a quality instead of a rate). The rest stays with Apple's: pictures with more than 8 bits, and everything
  * where there is no window to a computer or no encoder at its other end -- a phone, too.
+ *
+ * Applications often write BGRA (Flutter's camera does). VideoToolbox turns such a picture into planes before an encoder that
+ * has not said it takes BGRA, and emulated that was most of the work of recording. So the session is told that this one
+ * does, once it is known that the computer is to encode (encoder_prepare()), and the computer turns the pictures.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -24,6 +28,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern Boolean CVPixelBufferIsCompatibleWithAttributes(CVPixelBufferRef, CFDictionaryRef);     /* (CoreVideo's, in no header) */
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 #define say hakios_camera_say
@@ -50,7 +56,9 @@ struct encoder_class {
 	OSStatus        (*encode_frame)(CMBaseObjectRef, void *frame, CVPixelBufferRef, CMTime, CMTime, CFDictionaryRef, uint32_t *);
 	OSStatus        (*complete_frames)(CMBaseObjectRef, CMTime);
 	OSStatus        (*copy_supported)(CMBaseObjectRef, CFDictionaryRef *);
-	void *          others[16];
+	void *          others[2];
+	OSStatus        (*prepare)(CMBaseObjectRef);    /* once, when the properties are set and before the first picture */
+	void *          more[14];               /* (up to the one for pictures of several layers) */
 };
 struct vtable {
 	const void *    reserved;
@@ -67,6 +75,10 @@ static void *(*derived_storage)(CMBaseObjectRef);
 static const struct vtable *(*vtable_of)(CMBaseObjectRef);
 static const void *(*encoder_class_id)(void);
 static OSStatus (*emit)(void *session, void *frame, OSStatus, uint32_t flags, CMSampleBufferRef);
+/* (these three only for BGRA: without them it is as if the computer took none) */
+static OSStatus (*session_takes)(void *session, CFDictionaryRef);
+static OSStatus (*transfer_create)(CFAllocatorRef, CFTypeRef *);
+static OSStatus (*transfer_image)(CFTypeRef, CVPixelBufferRef, CVPixelBufferRef);
 
 /* metal-cpu, remote/protocol.h (struct rwr_movie) and remote/client.c */
 struct movie_shape {
@@ -74,12 +86,14 @@ struct movie_shape {
 };
 #define MOVIE_HEVC              0u
 #define MOVIE_H264              1u
+#define MOVIE_BGRA              0x100u          /* with the codec: such pictures too. A computer that does not know it refuses */
 #define MOVIE_VIDEO_RANGE       2u
 #define MOVIE_709               4u
 #define MOVIE_BYTES             (1u << 20)      /* what a picture may become */
 static void *(*movie_create)(const void *, uint8_t *, size_t *, char *, size_t);
 static int (*movie_picture)(void *, unsigned, unsigned, const void *, size_t, const void *, size_t, bool *, uint8_t *, size_t *,
     char *, size_t);
+static int (*movie_bgra)(void *, unsigned, unsigned, const void *, size_t, bool *, uint8_t *, size_t *, char *, size_t);
 static void (*movie_destroy)(void *);
 
 struct encoder {
@@ -97,6 +111,11 @@ struct encoder {
 	uint8_t *       bytes;
 	unsigned        pictures;
 	bool            still;                  /* a photograph's */
+	bool            main_profile;           /* HEVC's with 8 bits, asked for by name */
+	bool            offered;                /* the session gives BGRA as it is */
+	bool            bgra;                   /* ... and the computer takes it */
+	CFDictionaryRef apples;                 /* what Apple's encoder takes, once BGRA was offered */
+	CFTypeRef       transfer;               /* VideoToolbox's session that turns a picture into that */
 };
 
 static struct encoder *encoder_of(CMBaseObjectRef o) { return derived_storage(o); }
@@ -121,6 +140,7 @@ find_computer(void)
 		}
 		movie_picture = dlsym(library, "rwa_movie_picture");
 		movie_destroy = dlsym(library, "rwa_movie_destroy");
+		movie_bgra = dlsym(library, "rwa_movie_bgra");  /* (an older one has none) */
 		if (movie_picture != NULL && movie_destroy != NULL) {
 			movie_create = dlsym(library, "rwa_movie_create");
 		}
@@ -156,6 +176,12 @@ encoder_finalize(CMBaseObjectRef o)
 	}
 	if (e->format != NULL) {
 		CFRelease(e->format);
+	}
+	if (e->apples != NULL) {
+		CFRelease(e->apples);
+	}
+	if (e->transfer != NULL) {
+		CFRelease(e->transfer);
 	}
 	if (e->inner != NULL) {
 		CFRelease(e->inner);
@@ -210,6 +236,9 @@ encoder_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	if (CFEqual(key, CFSTR("AllowTemporalCompression"))) {
 		e->alone = value == kCFBooleanFalse;
 	}
+	if (CFEqual(key, CFSTR("ProfileLevel"))) {
+		e->main_profile = value != NULL && CFEqual(value, CFSTR("HEVC_Main_AutoLevel"));
+	}
 	OSStatus rc = e->inner_table->base->set_property(e->inner, key, value);
 
 	for (size_t i = 0; rc == ERR_NOT_SUPPORTED && i < TAKEN_AND_LEFT; i++) {
@@ -230,6 +259,104 @@ encoder_start(CMBaseObjectRef o, void *session, CMVideoDimensions size, CFDictio
 	e->session = session;
 	e->size = size;
 	return e->inner_table->derived->start_session(e->inner, session, size, options);
+}
+
+/* ---- BGRA ------------------------------------------------------------------------------------------ */
+
+static void
+add_number(CFMutableDictionaryRef to, CFStringRef key, int32_t n)
+{
+	CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt32Type, &n);
+
+	if (number != NULL) {
+		CFDictionarySetValue(to, key, number);
+		CFRelease(number);
+	}
+}
+
+/* The first of what Apple's encoder takes is what VideoToolbox makes of any other format */
+static OSType apples_first(const struct encoder *e) { return e->h264 ? '420v' : '420f'; }
+
+/*
+ * What a session is told its encoder takes: what Apple's say in their start (H264VideoEncoder of VideoProcessing), or when they
+ * are given a profile (VCPHEVC), or what the computer does. VideoToolbox gives a picture as it is that has one of
+ * the formats, the size, a surface, at least these alignments and pixels beyond its edges; every other goes through a
+ * VTPixelTransferSession into the first format. The computer needs neither alignment nor pixels beyond the edges.
+ */
+static CFDictionaryRef
+taken(const struct encoder *e, bool computer)
+{
+	const OSType formats[] = { apples_first(e), e->h264 ? '420f' : '420v', kCVPixelFormatType_32BGRA };
+	const void *numbers[3];
+	const CFIndex n = computer ? 3 : 2;
+	CFMutableDictionaryRef all = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionaryRef none = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFArrayRef list;
+
+	for (CFIndex i = 0; i < n; i++) {
+		numbers[i] = CFNumberCreate(NULL, kCFNumberSInt32Type, &formats[i]);
+	}
+	list = CFArrayCreate(NULL, numbers, n, &kCFTypeArrayCallBacks);
+	CFDictionarySetValue(all, kCVPixelBufferPixelFormatTypeKey, list);
+	CFDictionarySetValue(all, kCVPixelBufferIOSurfacePropertiesKey, none);
+	add_number(all, kCVPixelBufferWidthKey, e->size.width);
+	add_number(all, kCVPixelBufferHeightKey, e->size.height);
+	if (!computer) {
+		add_number(all, kCVPixelBufferBytesPerRowAlignmentKey, e->h264 ? 16 : 64);
+		add_number(all, kCVPixelBufferPlaneAlignmentKey, 64);
+		if (e->h264) {
+			add_number(all, kCVPixelBufferExtendedPixelsRightKey, -e->size.width & 15);
+			add_number(all, kCVPixelBufferExtendedPixelsBottomKey, -e->size.height & 15);
+		}
+	}
+	for (CFIndex i = 0; i < n; i++) {
+		CFRelease(numbers[i]);
+	}
+	CFRelease(list);
+	CFRelease(none);
+	return all;
+}
+
+/* Before the first picture: BGRA is asked for where the computer is likely to encode (decide() has the last word) */
+static OSStatus
+encoder_prepare(CMBaseObjectRef o)
+{
+	struct encoder *e = encoder_of(o);
+	CFDictionaryRef all;
+
+	/* (HEVC of another profile, or none, may be meant to have more than 8 bits, and has other formats) */
+	if (e->apples != NULL || session_takes == NULL || transfer_create == NULL || transfer_image == NULL ||
+	    (!e->h264 && (!e->main_profile || e->rate == 0 || e->alone)) || !find_computer() || movie_bgra == NULL) {
+		return 0;
+	}
+	all = taken(e, true);
+	e->apples = taken(e, false);
+	e->offered = session_takes(e->session, all) == 0;
+	CFRelease(all);
+	return 0;
+}
+
+/*
+ * PICTURE as Apple's encoder takes it, to be released: for those that were on their way when the offer was taken back.
+ * NULL: it cannot be made.
+ */
+static CVPixelBufferRef
+as_apple_takes(struct encoder *e, CVPixelBufferRef picture)
+{
+	CVPixelBufferRef made = NULL;
+
+	if (CVPixelBufferIsCompatibleWithAttributes(picture, e->apples)) {
+		return CVPixelBufferRetain(picture);
+	}
+	if ((e->transfer == NULL && transfer_create(NULL, &e->transfer) != 0) || CVPixelBufferCreate(NULL,
+	    CVPixelBufferGetWidth(picture), CVPixelBufferGetHeight(picture), apples_first(e), e->apples, &made) != 0) {
+		return NULL;
+	}
+	if (transfer_image(e->transfer, picture, made) != 0) {
+		CVPixelBufferRelease(made);
+		return NULL;
+	}
+	return made;
 }
 
 static uint32_t
@@ -264,9 +391,12 @@ describe(const uint8_t *bytes, size_t size, bool h264)
 static void
 decide(struct encoder *e, CVPixelBufferRef picture)
 {
-	const OSType is = CVPixelBufferGetPixelFormatType(picture);
+	const OSType given = CVPixelBufferGetPixelFormatType(picture);
+	/* (BGRA becomes what VideoToolbox would have made of it) */
+	const OSType is = e->offered && given == kCVPixelFormatType_32BGRA ? apples_first(e) : given;
 	struct movie_shape shape = {
-		.codec = e->h264 ? MOVIE_H264 : MOVIE_HEVC, .width = (uint32_t)CVPixelBufferGetWidth(picture), .height = (uint32_t)CVPixelBufferGetHeight(picture),
+		.codec = (e->h264 ? MOVIE_H264 : MOVIE_HEVC) | (e->offered ? MOVIE_BGRA : 0),
+		.width = (uint32_t)CVPixelBufferGetWidth(picture), .height = (uint32_t)CVPixelBufferGetHeight(picture),
 	};
 	size_t size = MOVIE_BYTES;
 	char why[512] = "";
@@ -300,10 +430,14 @@ decide(struct encoder *e, CVPixelBufferRef picture)
 		shape.key_every = 1;
 	}
 	shape.flags = (is_601 ? 0 : MOVIE_709) | (is == '420v' ? MOVIE_VIDEO_RANGE : 0);
-	if ((e->bytes = malloc(MOVIE_BYTES)) == NULL) {
+	if (e->bytes == NULL && (e->bytes = malloc(MOVIE_BYTES)) == NULL) {
 		return;
 	}
 	e->movie = movie_create(&shape, e->bytes, &size, why, sizeof(why));
+	if (e->movie == NULL && e->offered) {
+		say("iOS turns a video's BGRA pictures into planes itself: %s", why);
+		return;
+	}
 	if (e->movie == NULL) {
 		say("a %s is encoded by iOS itself, slowly: %s", e->still ? "photograph" : "video", why);
 		return;
@@ -316,12 +450,64 @@ decide(struct encoder *e, CVPixelBufferRef picture)
 		return;
 	}
 	e->by = COMPUTER;
+	e->bgra = e->offered;
 	if (e->still) {
 		say("a photograph's %u x %u pieces are encoded on the computer", shape.width, shape.height);
 		return;
 	}
-	say("a video of %u x %u, %u pictures and %.1f Mbit a second, is encoded on the computer", shape.width, shape.height,
-	    shape.rate, shape.bits / 1e6);
+	say("a video of %u x %u, %u pictures and %.1f Mbit a second, is encoded on the computer%s", shape.width, shape.height,
+	    shape.rate, shape.bits / 1e6, given == kCVPixelFormatType_32BGRA ? ", from BGRA" : "");
+}
+
+/*
+ * The first picture. Where the computer does not take BGRA (one with an older metal-gpu, or without an encoder), the
+ * session goes back to what it was told by Apple's encoder, and whose work it is is decided as if there had been no offer.
+ */
+static void
+first(struct encoder *e, CVPixelBufferRef picture)
+{
+	CVPixelBufferRef plain;
+
+	decide(e, picture);
+	if (!e->offered || e->bgra) {
+		return;
+	}
+	e->offered = false;
+	session_takes(e->session, e->apples);
+	if ((plain = as_apple_takes(e, picture)) != NULL) {
+		decide(e, plain);
+		CVPixelBufferRelease(plain);
+	}
+}
+
+/* PICTURE to the computer; 0, or -1 and WHY */
+static int
+hand_over(struct encoder *e, CVPixelBufferRef picture, bool *key, size_t *size, char *why, size_t why_size)
+{
+	const unsigned width = (unsigned)e->size.width, height = (unsigned)e->size.height;
+	const bool is_bgra = CVPixelBufferGetPixelFormatType(picture) == kCVPixelFormatType_32BGRA;
+	int rc;
+
+	/* (never more is read than the picture has) */
+	if (CVPixelBufferGetWidth(picture) != width || CVPixelBufferGetHeight(picture) != height ||
+	    (is_bgra ? !e->bgra : CVPixelBufferGetPlaneCount(picture) != 2)) {
+		snprintf(why, why_size, "not a picture in two planes, or of another size");
+		return -1;
+	}
+	if (CVPixelBufferLockBaseAddress(picture, kCVPixelBufferLock_ReadOnly) != 0) {
+		snprintf(why, why_size, "its memory is not to be had");
+		return -1;
+	}
+	if (is_bgra) {
+		rc = movie_bgra(e->movie, width, height, CVPixelBufferGetBaseAddress(picture), CVPixelBufferGetBytesPerRow(picture),
+		    key, e->bytes, size, why, why_size);
+	} else {
+		rc = movie_picture(e->movie, width, height, CVPixelBufferGetBaseAddressOfPlane(picture, 0),
+		    CVPixelBufferGetBytesPerRowOfPlane(picture, 0), CVPixelBufferGetBaseAddressOfPlane(picture, 1),
+		    CVPixelBufferGetBytesPerRowOfPlane(picture, 1), key, e->bytes, size, why, why_size);
+	}
+	CVPixelBufferUnlockBaseAddress(picture, kCVPixelBufferLock_ReadOnly);
+	return rc;
 }
 
 static CMSampleBufferRef
@@ -360,26 +546,31 @@ encoder_encode(CMBaseObjectRef o, void *frame, CVPixelBufferRef picture, CMTime 
 	size_t size = MOVIE_BYTES;
 	char why[512] = "";
 	bool key = options != NULL && CFDictionaryGetValue(options, CFSTR("ForceKeyFrame")) == kCFBooleanTrue;
-	int rc = -1;
+	CVPixelBufferRef plain = NULL;
+	OSStatus rc = -1;
 
 	pthread_mutex_lock(&e->lock);
 	if (e->by == UNDECIDED && picture != NULL) {
-		decide(e, picture);
+		first(e, picture);
+	}
+	if (picture != NULL && e->apples != NULL && !e->bgra && (picture = plain = as_apple_takes(e, picture)) == NULL) {
+		say("picture %u of a video is lost: iOS does not turn it into planes", e->pictures);
+		pthread_mutex_unlock(&e->lock);
+		return ERR_MALFUNCTION;
 	}
 	if (e->by != COMPUTER) {
 		pthread_mutex_unlock(&e->lock);
-		return e->inner_table->derived->encode_frame(e->inner, frame, picture, at, lasts, options, flags);
+		rc = e->inner_table->derived->encode_frame(e->inner, frame, picture, at, lasts, options, flags);
+		CVPixelBufferRelease(plain);
+		return rc;
 	}
 	key |= e->still;
-	if (picture == NULL || CVPixelBufferGetPlaneCount(picture) != 2) {
-		snprintf(why, sizeof(why), "not a picture in two planes");
-	} else if (CVPixelBufferLockBaseAddress(picture, kCVPixelBufferLock_ReadOnly) == 0) {
-		rc = movie_picture(e->movie, (unsigned)e->size.width, (unsigned)e->size.height,
-		    CVPixelBufferGetBaseAddressOfPlane(picture, 0), CVPixelBufferGetBytesPerRowOfPlane(picture, 0),
-		    CVPixelBufferGetBaseAddressOfPlane(picture, 1), CVPixelBufferGetBytesPerRowOfPlane(picture, 1), &key, e->bytes,
-		    &size, why, sizeof(why));
-		CVPixelBufferUnlockBaseAddress(picture, kCVPixelBufferLock_ReadOnly);
+	if (picture == NULL) {
+		snprintf(why, sizeof(why), "there is none");
+	} else {
+		rc = hand_over(e, picture, &key, &size, why, sizeof(why));
 	}
+	CVPixelBufferRelease(plain);
 	if (rc == 0 && (made = sample(e, size, at, lasts, key)) != NULL) {
 		e->pictures++;
 		rc = emit(e->session, frame, 0, 0, made);
@@ -431,7 +622,7 @@ static const struct base_class encoder_base = {
 	encoder_set_property, NULL, NULL, NULL
 };
 static const struct encoder_class encoder_derived = {
-	3, encoder_start, encoder_encode, encoder_complete, encoder_copy_supported, { NULL }
+	3, encoder_start, encoder_encode, encoder_complete, encoder_copy_supported, { NULL }, encoder_prepare, { NULL }
 };
 static const struct vtable encoder_vtable = { NULL, &encoder_base, &encoder_derived };
 
@@ -478,6 +669,9 @@ hakios_video_encoder(uint32_t codec, void *create)
 	vtable_of = dlsym(RTLD_DEFAULT, "CMBaseObjectGetVTable");
 	encoder_class_id = dlsym(RTLD_DEFAULT, "VTVideoEncoderGetClassID");
 	emit = dlsym(RTLD_DEFAULT, "VTEncoderSessionEmitEncodedFrame");
+	session_takes = dlsym(RTLD_DEFAULT, "VTEncoderSessionSetPixelBufferAttributes");
+	transfer_create = dlsym(RTLD_DEFAULT, "VTPixelTransferSessionCreate");
+	transfer_image = dlsym(RTLD_DEFAULT, "VTPixelTransferSessionTransferImage");
 	if (create == NULL || derived_create == NULL || derived_storage == NULL || vtable_of == NULL || encoder_class_id == NULL ||
 	    emit == NULL) {
 		say("VideoToolbox's functions are not there: video is encoded by iOS itself");
