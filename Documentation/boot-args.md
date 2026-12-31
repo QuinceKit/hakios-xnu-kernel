@@ -131,7 +131,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `fb_hz` | fb_hz=N the screen's pictures a second (60 by default; |
+| `fb_hz` | fb_hz=N the screen's pictures a second, 60 by default, and the most moves of a finger passed on |
 | `virtio_input` | Only with boot-arg virtio_input=1: the bus address is QEMU's and means nothing on the phone. |
 
 ### `iokit/Kernel/BoardGPU.cpp`

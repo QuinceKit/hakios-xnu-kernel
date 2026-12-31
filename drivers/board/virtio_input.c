@@ -94,7 +94,7 @@ struct input_device {
  * passed on, and not at every poll: there are two in one of the screen's pictures, and a move waits for a little less
  * than two.
  *
- * fb_hz=N   the screen's pictures a second (60 by default; MiniIOMobileFramebuffer.cpp), and so a finger's moves
+ * fb_hz=N   the screen's pictures a second, 60 by default, and the most moves of a finger passed on
  */
 static TUNABLE(uint32_t, input_hz, "fb_hz", 60);
 
