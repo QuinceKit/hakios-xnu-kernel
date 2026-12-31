@@ -606,6 +606,8 @@ sound_attach(int slot)
 	return control_request(&command, sizeof(command), &status, sizeof(status));
 }
 
+extern void HakiosHapticsReady(void);             /* iokit/Kernel/BoardHaptics.cpp */
+
 void
 hakios_virtio_sound_init(void)
 {
@@ -637,6 +639,12 @@ hakios_virtio_sound_init(void)
 				printf("virtio-sound: stream %u is %s\n", mic_stream,
 				    mic_attach() ? "the microphone, /dev/hakios-mic" : "no microphone: refused");
 			}
+			/*
+			 * QEMU has no motor, and the audio plug-in drops what iOS plays on its actuator. Its haptic server has
+			 * to run all the same: a ringtone has a track of vibrations, and the player waited for that server for
+			 * ever, before the first sound.
+			 */
+			HakiosHapticsReady();
 		}
 		return;
 	}
