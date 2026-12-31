@@ -1263,6 +1263,34 @@ scenario_direct_render(void)
 	direct_render(&f, raw, 1, y, 64, uv, 64, 64, 48, 0, 48, false, true);
 	CHECK(y[0] == 100 && y[47 * 64] == 100 && uv[0] == 128 && uv[1] == 128, "grey by 709: %u %u %u", y[0], uv[0], uv[1]);
 	/* the preview: a 4:3 picture on an iPhone 11's screen, its middle above the screen's, turned either way */
+	/* a 4x2 picture, turned: luma 1 to 8 by rows, the colours of its left and its right half */
+	static const uint8_t luma[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, colours[4] = { 100, 110, 200, 210 };
+	const struct direct_picture small = { luma, colours, 4, 4, 4, 2 };
+	struct direct_turn turn = { 0, 0, 4, 2, 90, false, false, false, false };
+	uint8_t ty[32], tuv[8];
+
+	CHECK(direct_turned(&small, &turn, ty, 2, tuv, 2, 2, 4) && memcmp(ty, "\5\1\6\2\7\3\10\4", 8) == 0 && tuv[0] == 100 &&
+	    tuv[1] == 110 && tuv[2] == 200 && tuv[3] == 210, "turned by 90");
+	turn.degrees = 270;
+	CHECK(direct_turned(&small, &turn, ty, 2, tuv, 2, 2, 4) && memcmp(ty, "\4\10\3\7\2\6\1\5", 8) == 0 && tuv[0] == 200, "by 270");
+	turn.degrees = 180;
+	CHECK(direct_turned(&small, &turn, ty, 4, tuv, 4, 4, 2) && memcmp(ty, "\10\7\6\5\4\3\2\1", 8) == 0 && tuv[0] == 200 &&
+	    tuv[2] == 100, "by 180");
+	turn.degrees = 90;
+	turn.flip_x = true;
+	CHECK(direct_turned(&small, &turn, ty, 2, tuv, 2, 2, 4) && memcmp(ty, "\1\5\2\6\3\7\4\10", 8) == 0, "turned, then mirrored");
+	turn = (struct direct_turn){ 2, 0, 2, 2, 0, false, false, true, false };
+	CHECK(direct_turned(&small, &turn, ty, 4, tuv, 4, 4, 2) && ty[0] == 3 && ty[3] == 4 && ty[4] == 7 && tuv[0] == 200, "a part");
+	static const uint8_t white[8] = { 235, 235, 235, 235, 16, 16, 16, 16 }, grey[4] = { 128, 128, 128, 128 };
+	const struct direct_picture range = { white, grey, 4, 4, 4, 2 };
+
+	turn = (struct direct_turn){ 0, 0, 4, 2, 0, false, false, true, true };
+	CHECK(direct_turned(&range, &turn, ty, 16, NULL, 0, 4, 2) && ty[0] == 255 && ty[1] == 255 && ty[2] == 255 && ty[3] == 255 &&
+	    ty[16] == 0 && ty[17] == 0 && ty[18] == 0, "BGRA of the video range: %u to %u", ty[16], ty[0]);
+	turn.left = 2;
+	CHECK(!direct_turned(&small, &turn, ty, 4, tuv, 4, 4, 2), "a part that is not in the picture");
+	turn = (struct direct_turn){ 0, 0, 4, 2, 45, false, false, false, false };
+	CHECK(!direct_turned(&small, &turn, ty, 4, tuv, 4, 4, 2), "a turn it cannot do");
 	struct direct_place at;
 
 	CHECK(direct_place(1654, 1240, 828, 1792, 0.46, 90, &at) && at.canvas_width == 1792 && at.canvas_height == 828 &&

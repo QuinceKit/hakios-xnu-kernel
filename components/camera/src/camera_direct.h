@@ -176,6 +176,101 @@ direct_render(const struct hakios_camera_frame *f, const uint8_t *raw, double zo
 }
 
 /*
+ * A part of a picture scaled, turned and converted in one step, each pixel the source's nearest: what iOS does for the
+ * pictures an app gets (AVCaptureVideoDataOutput), pass by pass over whole pictures, which takes an emulated processor
+ * a large part of a second.
+ */
+struct direct_turn {
+	uint32_t left, top, width, height;      /* the part of the source: even */
+	int degrees;                            /* clockwise: 0, 90, 180 or 270 */
+	bool flip_x, flip_y;                    /* mirrored after the turn */
+	bool video_range;                       /* the source's luma is 16 to 235 */
+	bool is_709;                            /* the source has ITU-R 709's weights, not 601's */
+};
+
+/*
+ * SOURCE as T says in all of a WIDTH x HEIGHT picture. UV NULL: Y is BGRA; else NV12 with the source's own values. False,
+ * and nothing written: the sizes, the part or the turn are none this can do.
+ */
+static inline bool
+direct_turned(const struct direct_picture *f, const struct direct_turn *t, uint8_t *y, size_t y_stride, uint8_t *uv,
+    size_t uv_stride, uint32_t width, uint32_t height)
+{
+	/* in 256ths: Cr to red, Cb to green, Cr to green, Cb to blue; of the full range and of the video range */
+	static const int weights[2][2][4] = {
+		{ { 359, 88, 183, 454 }, { 409, 100, 208, 516 } }, { { 403, 48, 120, 475 }, { 459, 55, 136, 541 } }
+	};
+	const int *w = weights[t->is_709][t->video_range];
+	bool side = t->degrees == 90 || t->degrees == 270;
+	/* where a pixel is in the source: what its column adds and what its row adds, for the luma and for the colours */
+	uint32_t across[DIRECT_MOST], across_uv[DIRECT_MOST / 2 + 1];
+	int16_t red[DIRECT_MOST / 2 + 1], green[DIRECT_MOST / 2 + 1], blue[DIRECT_MOST / 2 + 1];
+	int light[256];
+
+	if ((!side && t->degrees != 0 && t->degrees != 180) || width == 0 || height == 0 || width > DIRECT_MOST ||
+	    height > DIRECT_MOST || t->width < 2 || t->height < 2 || f->width > DIRECT_MOST || f->height > DIRECT_MOST ||
+	    t->left > f->width || t->width > f->width - t->left || t->top > f->height || t->height > f->height - t->top ||
+	    f->y_stride > 4 * DIRECT_MOST || f->uv_stride > 4 * DIRECT_MOST) {
+		return false;
+	}
+	/* a turn is a mirrored walk along one or both of the source's sides; so is a flip */
+	bool back_x = (t->degrees == 90 || t->degrees == 180) != t->flip_x;
+	bool back_y = (t->degrees == 180 || t->degrees == 270) != t->flip_y;
+	uint32_t along_x = side ? t->height : t->width, along_y = side ? t->width : t->height;
+	struct direct_axis columns = direct_axis(along_x, along_x, width), rows = direct_axis(along_y, along_y, height);
+
+	for (uint32_t i = 0; i < width; i++) {
+		uint32_t at = direct_at(&columns, back_x ? width - 1 - i : i);
+
+		across[i] = side ? (uint32_t)((t->top + at) * f->y_stride) : t->left + at;
+		if (i % 2 == 0) {
+			across_uv[i / 2] = side ? (uint32_t)((t->top + at) / 2 * f->uv_stride) : (t->left + at) & ~1u;
+		}
+	}
+	for (int i = 0; i < 256; i++) {
+		light[i] = t->video_range ? ((i - 16) * 298 + 128) >> 8 : i;
+	}
+	for (uint32_t r = 0; r < height; r++) {
+		uint32_t at = direct_at(&rows, back_y ? height - 1 - r : r);
+		const uint8_t *sy = f->y + (side ? t->left + at : (t->top + at) * f->y_stride);
+		const uint8_t *sc = f->uv + (side ? (t->left + at) & ~1u : (t->top + at) / 2 * f->uv_stride);
+		uint8_t *out = y + r * y_stride;
+
+		if (uv != NULL) {
+			for (uint32_t i = 0; i < width; i++) {
+				out[i] = sy[across[i]];
+			}
+			if (r % 2 == 0) {
+				out = uv + r / 2 * uv_stride;
+				for (uint32_t i = 0; i < (width + 1) / 2; i++) {
+					out[2 * i] = sc[across_uv[i]];
+					out[2 * i + 1] = sc[across_uv[i] + 1];
+				}
+			}
+			continue;
+		}
+		if (r % 2 == 0) {
+			for (uint32_t i = 0; i < (width + 1) / 2; i++) {
+				int cb = sc[across_uv[i]] - 128, cr = sc[across_uv[i] + 1] - 128;
+
+				red[i] = (int16_t)((cr * w[0]) >> 8);
+				green[i] = (int16_t)(-((cb * w[1] + cr * w[2]) >> 8));
+				blue[i] = (int16_t)((cb * w[3]) >> 8);
+			}
+		}
+		for (uint32_t i = 0; i < width; i++) {
+			int l = light[sy[across[i]]];
+
+			out[4 * i] = direct_clamp(l + blue[i / 2]);
+			out[4 * i + 1] = direct_clamp(l + green[i / 2]);
+			out[4 * i + 2] = direct_clamp(l + red[i / 2]);
+			out[4 * i + 3] = 255;
+		}
+	}
+	return true;
+}
+
+/*
  * Where the preview's picture goes. iOS's preview is as large as the screen, OUT_WIDTH x OUT_HEIGHT and upright, and the
  * camera's picture, SOURCE_WIDTH x SOURCE_HEIGHT and on its side, is to fill its width with its middle at CENTRE of the
  * screen's height (0 to 1, as a buffer lies that is turned by 90; seen on both cameras). What is above and below it is not the picture's. The buffer made for that lies on its side as the

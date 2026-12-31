@@ -99,8 +99,12 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework 
 # components/camera/src/camera_device.c and camera_isp.c, with the iPhone 11's formats: HAKIOS_IOS27); in QEMU the
 # kernel's camera may be one whose frames come from the host (camera_virtual=1: camera_direct.h)
 $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.dylib -framework CoreFoundation \
-	-framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc -o "$O/libhakios-capture.dylib" \
+	-framework CoreMedia -framework CoreVideo -framework IOSurface -framework VideoToolbox -lobjc -o "$O/libhakios-capture.dylib" \
 	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c" \
+	"$RN/../components/camera/src/video_encoder.c"
+# the same encoder in videocodecd, for applications that record (components/camera/src/inject_codec.c)
+$DYN -O2 -dynamiclib -install_name /hakios/lib/libhakios-codec.dylib -framework CoreFoundation -framework CoreMedia \
+	-framework CoreVideo -o "$O/libhakios-codec.dylib" "$RN/../components/camera/src/inject_codec.c" \
 	"$RN/../components/camera/src/video_encoder.c"
 # locationd's Mescal signer given up before it waits on fairplayd for good (components/location/inject_locationd.c)
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"

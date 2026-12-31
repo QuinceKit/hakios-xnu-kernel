@@ -1,5 +1,5 @@
 /*
- * The encoder of recorded video in QEMU: HEVC made on the computer that runs the virtual device, by the program that
+ * The encoder of recorded video in QEMU: HEVC and H.264 made on the computer that runs the virtual device, by the program that
  * draws for it (QuinceKit's metal-cpu, remote/movie.h). Part of libhakios-capture.dylib, in cameracaptured.
  *
  * An iPhone's encoder is a chip. The only other one iOS has is Apple's in software (VCPHEVC, see register_hevc_encoder
@@ -61,7 +61,7 @@ struct vtable {
 #define ERR_MALFUNCTION         (-12911)        /* kVTVideoEncoderMalfunctionErr */
 
 typedef OSStatus (*create_fn)(CMVideoCodecType, CFAllocatorRef, CMBaseObjectRef *);
-static create_fn apples;
+static create_fn apples_hevc, apples_h264;
 static OSStatus (*derived_create)(CFAllocatorRef, const struct vtable *, const void *, CMBaseObjectRef *);
 static void *(*derived_storage)(CMBaseObjectRef);
 static const struct vtable *(*vtable_of)(CMBaseObjectRef);
@@ -72,6 +72,8 @@ static OSStatus (*emit)(void *session, void *frame, OSStatus, uint32_t flags, CM
 struct movie_shape {
 	uint32_t        codec, width, height, rate, bits, key_every, flags, quantizer;
 };
+#define MOVIE_HEVC              0u
+#define MOVIE_H264              1u
 #define MOVIE_VIDEO_RANGE       2u
 #define MOVIE_709               4u
 #define MOVIE_BYTES             (1u << 20)      /* what a picture may become */
@@ -85,6 +87,7 @@ struct encoder {
 	const struct vtable *inner_table;
 	void *          session;
 	CMVideoDimensions size;
+	bool            h264;
 	enum { UNDECIDED, COMPUTER, APPLE } by;
 	void *          movie;
 	CMVideoFormatDescriptionRef format;
@@ -98,10 +101,16 @@ struct encoder {
 
 static struct encoder *encoder_of(CMBaseObjectRef o) { return derived_storage(o); }
 
-/* The library of the Metal driver this process draws with: it has the window. (False: this process has none.) */
+/*
+ * The library of the Metal driver has the window to the computer: this process draws with it, or, as videocodecd, it
+ * takes the library alone. (False: there is none in this image.)
+ */
+#define GPU_LIBRARY     "/hakios/lib/HakiosMetal.bundle/libhakios-gpu.dylib"
+
 static bool
 find_computer(void)
 {
+	(void)dlopen(GPU_LIBRARY, RTLD_NOW | RTLD_LOCAL);
 	for (uint32_t i = 0; movie_create == NULL && i < _dyld_image_count(); i++) {
 		const char *path = _dyld_get_image_name(i), *name = path != NULL ? strrchr(path, '/') : NULL;
 		void *library;
@@ -118,6 +127,19 @@ find_computer(void)
 	}
 	return movie_create != NULL;
 }
+
+/*
+ * What iOS recommends for a video (recommendedVideoSettingsForAssetWriterWithOutputFileType:) and the phone's encoder
+ * knows, Apple's software one does not: a writer refuses settings with a property its encoder does not list. They are
+ * hints on speed and rate. The pictures come out right without them.
+ */
+static const CFStringRef taken_and_left[] = {
+	CFSTR("AllowFrameReordering"), CFSTR("AllowOpenGOP"), CFSTR("ExpectedFrameRate"), CFSTR("MaxAllowedFrameQP"),
+	CFSTR("MaxKeyFrameIntervalDuration"), CFSTR("MaximumRealTimeFrameRate"), CFSTR("MinAllowedFrameQP"), CFSTR("Priority"),
+	CFSTR("RealTime"), CFSTR("RelaxAverageBitRateTarget"),
+};
+#define TAKEN_AND_LEFT (sizeof(taken_and_left) / sizeof(taken_and_left[0]))
+#define ERR_NOT_SUPPORTED       (-12900)        /* kVTPropertyNotSupportedErr */
 
 /* ---- the base class: Apple's encoder answers ----------------------------------------------------- */
 
@@ -153,8 +175,8 @@ encoder_invalidate(CMBaseObjectRef o)
 static CFStringRef
 encoder_description(CMBaseObjectRef o)
 {
-	(void)o;
-	return CFSTR("HEVC, encoded on the computer that runs the virtual device");
+	return encoder_of(o)->h264 ? CFSTR("H.264, encoded on the computer that runs the virtual device") :
+	       CFSTR("HEVC, encoded on the computer that runs the virtual device");
 }
 
 static OSStatus
@@ -188,7 +210,14 @@ encoder_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	if (CFEqual(key, CFSTR("AllowTemporalCompression"))) {
 		e->alone = value == kCFBooleanFalse;
 	}
-	return e->inner_table->base->set_property(e->inner, key, value);
+	OSStatus rc = e->inner_table->base->set_property(e->inner, key, value);
+
+	for (size_t i = 0; rc == ERR_NOT_SUPPORTED && i < TAKEN_AND_LEFT; i++) {
+		if (CFEqual(key, taken_and_left[i])) {
+			rc = 0;
+		}
+	}
+	return rc;
 }
 
 /* ---- the encoder ----------------------------------------------------------------------------------- */
@@ -211,7 +240,7 @@ within(double v, double least, double most)
 
 /* What the video's description is made of: the sets, each after its length, are in BYTES */
 static CMVideoFormatDescriptionRef
-describe(const uint8_t *bytes, size_t size)
+describe(const uint8_t *bytes, size_t size, bool h264)
 {
 	const uint8_t *set[8];
 	size_t set_size[8], n = 0;
@@ -225,7 +254,10 @@ describe(const uint8_t *bytes, size_t size)
 		set[n] = bytes + at + 4;
 		at += 4 + set_size[n];
 	}
-	return CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, n, set, set_size, 4, NULL, &format) == 0 ? format : NULL;
+	OSStatus rc = h264 ? CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, n, set, set_size, 4, &format) :
+	    CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, n, set, set_size, 4, NULL, &format);
+
+	return rc == 0 ? format : NULL;
 }
 
 /* At the first picture: whose work this is */
@@ -234,7 +266,7 @@ decide(struct encoder *e, CVPixelBufferRef picture)
 {
 	const OSType is = CVPixelBufferGetPixelFormatType(picture);
 	struct movie_shape shape = {
-		.codec = 0, .width = (uint32_t)CVPixelBufferGetWidth(picture), .height = (uint32_t)CVPixelBufferGetHeight(picture),
+		.codec = e->h264 ? MOVIE_H264 : MOVIE_HEVC, .width = (uint32_t)CVPixelBufferGetWidth(picture), .height = (uint32_t)CVPixelBufferGetHeight(picture),
 	};
 	size_t size = MOVIE_BYTES;
 	char why[512] = "";
@@ -248,8 +280,9 @@ decide(struct encoder *e, CVPixelBufferRef picture)
 	}
 
 	e->by = APPLE;
-	e->still = e->alone && e->quality != 0;
-	if ((!e->still && (e->rate == 0 || e->alone)) || (is != '420v' && is != '420f') || (int32_t)shape.width != e->size.width ||
+	e->still = !e->h264 && e->alone && e->quality != 0;
+	/* (HEVC without a rate may be a part of a photograph; H.264 is always a video, and Apple's encoder fails at it here) */
+	if ((!e->h264 && !e->still && (e->rate == 0 || e->alone)) || (is != '420v' && is != '420f') || (int32_t)shape.width != e->size.width ||
 	    (int32_t)shape.height != e->size.height || !find_computer()) {
 		return;
 	}
@@ -260,7 +293,7 @@ decide(struct encoder *e, CVPixelBufferRef picture)
 	if (e->key_every != 0 && (every == 0 || e->key_every < every)) {
 		every = e->key_every;
 	}
-	shape.key_every = within(every != 0 ? every : shape.rate, 1, 36000);
+	shape.key_every = e->alone ? 1 : within(every != 0 ? every : shape.rate, 1, 36000);
 	if (e->still) {
 		/* (0.85, the Camera's: 23) */
 		shape.quantizer = within(40.5 - 20 * e->quality, 18, 40);
@@ -275,7 +308,7 @@ decide(struct encoder *e, CVPixelBufferRef picture)
 		say("a %s is encoded by iOS itself, slowly: %s", e->still ? "photograph" : "video", why);
 		return;
 	}
-	if ((e->format = describe(e->bytes, size)) == NULL) {
+	if ((e->format = describe(e->bytes, size, e->h264)) == NULL) {
 		say("a %s is encoded by iOS itself, slowly: the computer's description of it is not taken",
 		    e->still ? "photograph" : "video");
 		movie_destroy(e->movie);
@@ -373,7 +406,24 @@ encoder_copy_supported(CMBaseObjectRef o, CFDictionaryRef *supported)
 {
 	struct encoder *e = encoder_of(o);
 
-	return e->inner_table->derived->copy_supported(e->inner, supported);
+	CFDictionaryRef has = NULL, none;
+	CFMutableDictionaryRef all;
+	OSStatus rc = e->inner_table->derived->copy_supported(e->inner, &has);
+
+	*supported = has;
+	if (rc != 0 || has == NULL || (all = CFDictionaryCreateMutableCopy(NULL, 0, has)) == NULL) {
+		return rc;
+	}
+	none = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	for (size_t i = 0; none != NULL && i < TAKEN_AND_LEFT; i++) {
+		CFDictionaryAddValue(all, taken_and_left[i], none);     /* (what is there already stays) */
+	}
+	if (none != NULL) {
+		CFRelease(none);
+	}
+	CFRelease(has);
+	*supported = all;
+	return 0;
 }
 
 static const struct base_class encoder_base = {
@@ -391,7 +441,7 @@ encoder_create(CMVideoCodecType codec, CFAllocatorRef allocator, CMBaseObjectRef
 	CMBaseObjectRef inner = NULL, o = NULL;
 	const struct vtable *table;
 	struct encoder *e;
-	OSStatus rc = apples(codec, allocator, &inner);
+	OSStatus rc = (codec == 'avc1' ? apples_h264 : apples_hevc)(codec, allocator, &inner);
 
 	*out = NULL;
 	if (rc != 0 || inner == NULL) {
@@ -410,18 +460,19 @@ encoder_create(CMVideoCodecType codec, CFAllocatorRef allocator, CMBaseObjectRef
 	memset(e, 0, sizeof(*e));
 	pthread_mutex_init(&e->lock, NULL);
 	e->inner = inner;
+	e->h264 = codec == 'avc1';
 	e->inner_table = table;
 	*out = o;
 	return 0;
 }
 
-/* What to register in place of CREATE, Apple's software encoder's: an encoder with that one in it (or CREATE itself) */
-void *hakios_video_encoder(void *create);
+/* What to register for CODEC in place of CREATE, Apple's software encoder's: an encoder with that one in it (or CREATE itself) */
+void *hakios_video_encoder(uint32_t codec, void *create);
 
 void *
-hakios_video_encoder(void *create)
+hakios_video_encoder(uint32_t codec, void *create)
 {
-	apples = (create_fn)create;
+	*(codec == 'avc1' ? &apples_h264 : &apples_hevc) = (create_fn)create;
 	derived_create = dlsym(RTLD_DEFAULT, "CMDerivedObjectCreate");
 	derived_storage = dlsym(RTLD_DEFAULT, "CMBaseObjectGetDerivedStorage");
 	vtable_of = dlsym(RTLD_DEFAULT, "CMBaseObjectGetVTable");

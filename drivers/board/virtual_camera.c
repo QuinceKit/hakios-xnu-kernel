@@ -7,7 +7,8 @@
  * The device is the phones' (sys/board/camera.h), with these differences:
  *   the frames are finished pictures, NV12 (HAKIOS_CAMERA_FORMAT_NV12), not a sensor's RAW10;
  *   a read of the header alone does not wait and is no use of the camera: the host's webcam stays off;
- *   both cameras are there, the back one (0) and the front one (1), and show the same; the host is told which is used;
+ *   both cameras are there, the back one (0) and the front one (1), one at a time; the host is told which is used
+ *   and may show another picture for each;
  *   the exposure and the focus are taken and change nothing.
  *
  * The host is told that the camera is in use with each frame read, and that it is not a second after the last one or

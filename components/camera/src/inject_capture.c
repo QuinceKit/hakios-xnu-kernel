@@ -38,12 +38,16 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
+#include <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
+#include <ptrauth.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -51,6 +55,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "camera_direct.h"
+#include "register_encoder.h"
 
 static int torch = -1;                  /* /dev/hakios-torch */
 static Class device_class, stream_class;
@@ -61,6 +66,7 @@ static void
 say(const char *format, ...) __printflike(1, 2);
 static void preview_path(void);
 static void live_photo_path(void);
+static void quick_turns(void);
 static void photograph_path(void);
 static void stitcher_render(id self, SEL selector, void *sample_buffer, id input);
 
@@ -521,40 +527,6 @@ no_prewarm(__unused id self, __unused SEL selector, __unused unsigned version, _
 {
 }
 
-/*
- * The photograph's encoder: HEIC is HEVC, and VideoToolbox here has only the iPhone's hardware HEVC encoders.
- * Apple's software codec (VCPHEVC.videocodec) has an encoder its own registration leaves out; it is
- * registered here, as the codec registers its decoder. In QEMU a video's pictures go to the computer instead
- * (video_encoder.c).
- */
-void *hakios_video_encoder(void *create);        /* video_encoder.c */
-
-static void
-register_hevc_encoder(void)
-{
-	void *codec = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
-	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
-	void *create = codec != NULL ? dlsym(codec, "HEVCVideoEncoder_CreateInstance") : NULL;
-	int (*register_encoder)(uint32_t, CFDictionaryRef, void *) = vt != NULL ? dlsym(vt, "VTRegisterVideoEncoderWithInfo") : NULL;
-	CFStringRef *id_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_EncoderID") : NULL;
-	CFStringRef *name_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_EncoderName") : NULL;
-	CFStringRef *hardware_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated") : NULL;
-
-	if (create == NULL || register_encoder == NULL || id_key == NULL || name_key == NULL || hardware_key == NULL) {
-		say("hakios: cameracaptured: no software HEVC encoder to register\n");
-		return;
-	}
-	const void *keys[] = { *id_key, *name_key, *hardware_key };
-	const void *values[] = { CFSTR("com.apple.videotoolbox.videoencoder.hevc.vcp"), CFSTR("HEVC (VCPHEVC, software)"),
-		kCFBooleanFalse };
-	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
-	    &kCFTypeDictionaryValueCallBacks);
-	int status = register_encoder('hvc1', info, hakios_video_encoder(create));
-
-	CFRelease(info);
-	say("hakios: cameracaptured: the software HEVC encoder registered for 'hvc1' (%d)\n", status);
-}
-
 static bool
 replace_class_method(const char *class_name, const char *selector, const char *types, IMP with, IMP *original)
 {
@@ -583,6 +555,7 @@ camera_init(void)
 		return;
 	}
 	original_factory = (factory_fn)was;
+	quick_turns();
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod", "i@:", (IMP)no_stabilization, NULL);
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationType", "i@:", (IMP)no_stabilization, NULL);
 	if (replace("BWAudioSourceNode", "start:", "B@:^@", (IMP)audio_source_start, &was)) {
@@ -620,7 +593,7 @@ camera_init(void)
 	preview_path();
 	live_photo_path();
 	photograph_path();
-	register_hevc_encoder();
+	say("hakios: cameracaptured: %s\n", register_hevc_encoder());
 	say("hakios: cameracaptured: the camera is the kernel's (/dev/hakios-camera)\n");
 }
 
@@ -641,14 +614,66 @@ static crop_mode_fn original_set_crop_mode;
  * Preview Scaler instead.
  */
 typedef void (*rotation_fn)(id, SEL, int);
+typedef void (*flip_fn)(id, SEL, BOOL);
 static rotation_fn original_stitcher_rotation;
+static flip_fn original_stitcher_flip_x, original_stitcher_flip_y;
 static int stitcher_rotation = -1;
+static BOOL stitcher_flip_x, stitcher_flip_y;
+static id waiting_stitcher;             /* (weak) one that was told its turn, and whose scaler is still to come */
+extern id objc_storeWeak(id *location, id object);
+extern id objc_loadWeakRetained(id *location);
+extern void objc_release(id object);
+
+static void
+turn_scaler(id scaler)
+{
+	if (!class_respondsToSelector(object_getClass(scaler), sel_registerName("setRotationDegrees:"))) {
+		return;
+	}
+	((void (*)(id, SEL, int))objc_msgSend)(scaler, sel_registerName("setRotationDegrees:"), stitcher_rotation);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(scaler, sel_registerName("setFlipHorizontal:"), stitcher_flip_x);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(scaler, sel_registerName("setFlipVertical:"), stitcher_flip_y);
+	say("hakios: cameracaptured: the Preview Scaler turns the picture by %d degrees%s%s for the stitcher, which is passed by\n",
+	    stitcher_rotation, stitcher_flip_x ? ", left to right" : "", stitcher_flip_y ? ", upside down" : "");
+}
+
+/*
+ * The graph makes the stitcher, tells it its turn, and makes the Preview Scaler after that. An application's preview
+ * (AVCaptureVideoPreviewLayer) has no stitcher, and its layer turns the picture: that scaler is left as the graph made it.
+ */
+static void
+scaler_made(id scaler)
+{
+	id stitcher = objc_loadWeakRetained(&waiting_stitcher);
+
+	(void)objc_storeWeak(&waiting_stitcher, NULL);
+	if (stitcher != NULL) {
+		turn_scaler(scaler);
+		objc_release(stitcher);
+	}
+}
 
 static void
 stitcher_set_rotation(id self, SEL sel, int degrees)
 {
 	stitcher_rotation = degrees;
+	stitcher_flip_x = stitcher_flip_y = NO;         /* (told after this) */
 	original_stitcher_rotation(self, sel, degrees);
+	(void)objc_storeWeak(&waiting_stitcher, self);
+}
+
+static void
+stitcher_set_flip_x(id self, SEL sel, BOOL flip)
+{
+	stitcher_flip_x = flip;
+	original_stitcher_flip_x(self, sel, flip);
+}
+
+static void
+stitcher_set_flip_y(id self, SEL sel, BOOL flip)
+{
+	stitcher_flip_y = flip;
+	original_stitcher_flip_y(self, sel, flip);
 }
 
 /*
@@ -794,7 +819,7 @@ placed_sample(id stitcher, CMSampleBufferRef sample)
 	}
 	(void)ivar_read(stitcher, "_primaryCaptureRectCenter", "{CGPoint=", centre, sizeof(centre));
 	if (out[0] <= 0 || out[1] <= 0 || !direct_place((uint32_t)CVPixelBufferGetWidth(from), (uint32_t)CVPixelBufferGetHeight(from),
-	    (uint32_t)out[0], (uint32_t)out[1], centre[0], stitcher_rotation >= 0 ? stitcher_rotation : 90, &p)) {
+	    (uint32_t)out[0], (uint32_t)out[1], centre[0], (stitcher_rotation == 270) != stitcher_flip_y ? 270 : 90, &p)) {
 		return NULL;
 	}
 	to = place_buffer(&p, format);
@@ -922,6 +947,185 @@ keep_sample(__unused id self, __unused SEL selector, CMSampleBufferRef sample)
 	return made;
 }
 
+/*
+ * The pictures of an app that asks for them one by one (AVCaptureVideoDataOutput; Flutter's camera is one) are turned
+ * upright, scaled and mostly made BGRA by a VTPixelRotationSession of BWPixelTransferNode. Without the phone's scaler
+ * vImage does it on the processor, in a pass over the picture for each step: emulated, all four processors were full
+ * and the app got a few pictures a second. The virtual camera's pictures take one pass here (camera_direct.h).
+ * Whatever direct_turned() does not know goes to iOS as before.
+ */
+extern OSStatus VTPixelRotationSessionRotateSubImage(VTPixelRotationSessionRef, CVPixelBufferRef, CVPixelBufferRef, CGRect,
+    CGRect);
+OSStatus rotate_part_as_before(VTPixelRotationSessionRef, CVPixelBufferRef, CVPixelBufferRef, CGRect, CGRect);
+OSStatus rotate_image_as_before(VTPixelRotationSessionRef, CVPixelBufferRef, CVPixelBufferRef);
+
+static bool
+session_says(VTPixelRotationSessionRef session, CFStringRef key)
+{
+	CFTypeRef value = NULL;
+	bool yes = VTSessionCopyProperty(session, key, NULL, &value) == 0 && value == kCFBooleanTrue;
+
+	if (value != NULL) {
+		CFRelease(value);
+	}
+	return yes;
+}
+
+static int
+session_turn(VTPixelRotationSessionRef session)
+{
+	CFTypeRef value = NULL;
+	int degrees = 0;
+
+	if (VTSessionCopyProperty(session, kVTPixelRotationPropertyKey_Rotation, NULL, &value) != 0) {
+		return -1;
+	}
+	if (value != NULL) {
+		degrees = CFEqual(value, kVTRotation_CW90) ? 90 : CFEqual(value, kVTRotation_180) ? 180 :
+		    CFEqual(value, kVTRotation_CCW90) ? 270 : CFEqual(value, kVTRotation_0) ? 0 : -1;
+		CFRelease(value);
+	}
+	return degrees;
+}
+
+static bool
+whole(CGRect r, CVPixelBufferRef buffer)
+{
+	return r.origin.x == 0 && r.origin.y == 0 && r.size.width == CVPixelBufferGetWidth(buffer) &&
+	       r.size.height == CVPixelBufferGetHeight(buffer);
+}
+
+static bool
+turned_here(VTPixelRotationSessionRef session, CVPixelBufferRef from, CVPixelBufferRef to, CGRect part)
+{
+	static int told;
+	static struct direct_turn last;
+	OSType in = CVPixelBufferGetPixelFormatType(from), out = CVPixelBufferGetPixelFormatType(to);
+	size_t wide = CVPixelBufferGetWidth(from), high = CVPixelBufferGetHeight(from);
+	bool bgra = out == kCVPixelFormatType_32BGRA, done = false;
+
+	if ((in != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && in != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||
+	    (!bgra && out != in) || wide > DIRECT_MOST || high > DIRECT_MOST || !(part.origin.x >= 0) || !(part.origin.y >= 0) ||
+	    !(part.size.width >= 2) || !(part.size.height >= 2) || !(part.origin.x + part.size.width <= wide) ||
+	    !(part.origin.y + part.size.height <= high)) {
+		return false;
+	}
+	CFTypeRef matrix = CVBufferCopyAttachment(from, kCVImageBufferYCbCrMatrixKey, NULL);
+	struct direct_turn t = {
+		.left = (uint32_t)part.origin.x & ~1u, .top = (uint32_t)part.origin.y & ~1u,
+		.width = (uint32_t)part.size.width & ~1u, .height = (uint32_t)part.size.height & ~1u,
+		.degrees = session_turn(session),
+		.flip_x = session_says(session, kVTPixelRotationPropertyKey_FlipHorizontalOrientation),
+		.flip_y = session_says(session, kVTPixelRotationPropertyKey_FlipVerticalOrientation),
+		.video_range = in == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+		.is_709 = matrix == NULL || !CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4),
+	};
+
+	if (matrix != NULL) {
+		CFRelease(matrix);
+	}
+	if (CVPixelBufferLockBaseAddress(from, kCVPixelBufferLock_ReadOnly) != 0) {
+		return false;
+	}
+	if (CVPixelBufferLockBaseAddress(to, 0) == 0) {
+		struct direct_picture f = {
+			.y = CVPixelBufferGetBaseAddressOfPlane(from, 0), .uv = CVPixelBufferGetBaseAddressOfPlane(from, 1),
+			.y_stride = CVPixelBufferGetBytesPerRowOfPlane(from, 0),
+			.uv_stride = CVPixelBufferGetBytesPerRowOfPlane(from, 1),
+			.width = (uint32_t)wide, .height = (uint32_t)high,
+		};
+		uint8_t *y = bgra ? CVPixelBufferGetBaseAddress(to) : CVPixelBufferGetBaseAddressOfPlane(to, 0);
+		uint8_t *uv = bgra ? NULL : CVPixelBufferGetBaseAddressOfPlane(to, 1);
+
+		if (f.y != NULL && f.uv != NULL && y != NULL && (bgra || uv != NULL)) {
+			done = direct_turned(&f, &t, y, bgra ? CVPixelBufferGetBytesPerRow(to) : CVPixelBufferGetBytesPerRowOfPlane(to, 0),
+			    uv, bgra ? 0 : CVPixelBufferGetBytesPerRowOfPlane(to, 1), (uint32_t)CVPixelBufferGetWidth(to),
+			    (uint32_t)CVPixelBufferGetHeight(to));
+		}
+		CVPixelBufferUnlockBaseAddress(to, 0);
+	}
+	CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
+	if (done) {
+		CVBufferPropagateAttachments(from, to);
+	}
+	if (told < 40 && memcmp(&t, &last, sizeof(t)) != 0) {
+		told++;
+		last = t;
+		say("hakios: cameracaptured: an app's pictures, %zux%zu (part %.0fx%.0f) to %zux%zu%s, turned %d%s%s: %s\n", wide, high,
+		    part.size.width, part.size.height, CVPixelBufferGetWidth(to), CVPixelBufferGetHeight(to), bgra ? " BGRA" : "",
+		    t.degrees, t.flip_x ? ", mirrored" : "", t.flip_y ? ", upside down" : "", done ? "in one step" : "left to iOS");
+	}
+	return done;
+}
+
+static OSStatus
+rotate_part(VTPixelRotationSessionRef session, CVPixelBufferRef from, CVPixelBufferRef to, CGRect part, CGRect place)
+{
+	if (hakios_camera_gives_pictures && session != NULL && from != NULL && to != NULL && whole(place, to) &&
+	    turned_here(session, from, to, part)) {
+		return 0;
+	}
+	return rotate_part_as_before(session, from, to, part, place);
+}
+
+static OSStatus
+rotate_image(VTPixelRotationSessionRef session, CVPixelBufferRef from, CVPixelBufferRef to)
+{
+	if (hakios_camera_gives_pictures && session != NULL && from != NULL && to != NULL &&
+	    turned_here(session, from, to, CGRectMake(0, 0, CVPixelBufferGetWidth(from), CVPixelBufferGetHeight(from)))) {
+		return 0;
+	}
+	return rotate_image_as_before(session, from, to);
+}
+
+/*
+ * CMCapture calls the two functions from inside the shared cache, where dyld's interposing does not reach: their first
+ * four instructions become a jump to the ones above. What was there runs in rotate_*_as_before, then the rest of the
+ * function: none of the four depends on where it is. Where they are not the ones expected, nothing is changed.
+ */
+#define AS_BEFORE(name, w1, w2, w3)                                                                         \
+	__asm__(".text\n.p2align 2\n_" #name "_as_before:\n"                                               \
+	    "\t.long 0xd503237f, " #w1 ", " #w2 ", " #w3 "\n"                                                \
+	    "\tadrp x16, _" #name "_rest@PAGE\n\tldr x16, [x16, _" #name "_rest@PAGEOFF]\n\tbr x16\n");      \
+	__attribute__((used)) uintptr_t name##_rest __attribute__((visibility("hidden")));                     \
+	static const uint32_t name##_starts[4] = { 0xd503237f, w1, w2, w3 }
+
+AS_BEFORE(rotate_part, 0xd10603ff, 0x6d0e3bef, 0x6d0f33ed);
+AS_BEFORE(rotate_image, 0xd103c3ff, 0x6d053bef, 0x6d0633ed);
+
+static bool
+jump_to(const void *function, const void *to, const uint32_t starts[4], uintptr_t *rest)
+{
+	const uintptr_t at = (uintptr_t)ptrauth_strip(function, ptrauth_key_function_pointer);
+	const uintptr_t there = (uintptr_t)ptrauth_strip(to, ptrauth_key_function_pointer);
+	const vm_address_t page = at & ~(vm_address_t)(vm_page_size - 1);
+	uint32_t jump[4] = { 0x58000050, 0xd61f0200 };  /* ldr x16, <the address after the jump>; br x16 */
+
+	memcpy(&jump[2], &there, sizeof(there));
+	if (at + sizeof(jump) > page + vm_page_size || memcmp((const void *)at, starts, sizeof(jump)) != 0 ||
+	    vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != 0) {
+		return false;
+	}
+	*rest = at + sizeof(jump);
+	memcpy((void *)at, jump, sizeof(jump));
+	vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)at, sizeof(jump));
+	return true;
+}
+
+static void
+quick_turns(void)
+{
+	bool part = jump_to((const void *)VTPixelRotationSessionRotateSubImage, (const void *)rotate_part, rotate_part_starts,
+	    &rotate_part_rest);
+	bool image = jump_to((const void *)VTPixelRotationSessionRotateImage, (const void *)rotate_image, rotate_image_starts,
+	    &rotate_image_rest);
+
+	if (!part || !image) {
+		say("hakios: cameracaptured: not the VideoToolbox this was written for: apps' pictures are turned by iOS\n");
+	}
+}
+
 typedef void (*render_fn)(id, SEL, void *, id);
 static render_fn original_decompressor;
 
@@ -1046,16 +1250,7 @@ set_crop_mode(id self, SEL sel, int mode)
 	original_set_crop_mode(self, sel, mode == 1 ? 0 : mode);
 	/* (a movie's, "Movie File Zoomer", is not turned: the file says how it was held) */
 	if (mode == 1 && name != nil && CFEqual((CFStringRef)name, CFSTR("Preview Scaler"))) {
-		SEL rotate = sel_registerName("setRotationDegrees:");
-		int degrees = stitcher_rotation >= 0 ? stitcher_rotation : 90;
-
-		if (class_respondsToSelector(object_getClass(self), rotate)) {
-			((void (*)(id, SEL, int))objc_msgSend)(self, rotate, degrees);
-			say("hakios: cameracaptured: the Preview Scaler turns the camera's buffer by %d degrees (the stitcher's, which is "
-			    "passed by%s)\n", degrees, stitcher_rotation >= 0 ? "" : "; none given yet: 90");
-		} else {
-			say("hakios: cameracaptured: the Preview Scaler has no setRotationDegrees: the preview stays unturned\n");
-		}
+		scaler_made(self);
 	}
 }
 
@@ -1066,6 +1261,12 @@ preview_path(void)
 
 	if (replace("BWPreviewStitcherNode", "setRotationDegrees:", "v@:i", (IMP)stitcher_set_rotation, &rotation)) {
 		original_stitcher_rotation = (rotation_fn)rotation;
+	}
+	if (replace("BWPreviewStitcherNode", "setFlipHorizontal:", "v@:B", (IMP)stitcher_set_flip_x, &rotation)) {
+		original_stitcher_flip_x = (flip_fn)rotation;
+	}
+	if (replace("BWPreviewStitcherNode", "setFlipVertical:", "v@:B", (IMP)stitcher_set_flip_y, &rotation)) {
+		original_stitcher_flip_y = (flip_fn)rotation;
 	}
 
 	if (replace("BWPixelTransferNode", "setCropMode:", "v@:i", (IMP)set_crop_mode, &crop)) {

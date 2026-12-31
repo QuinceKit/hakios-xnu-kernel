@@ -37,7 +37,7 @@ struct thing {
 	int refs;
 	enum { NUMBER = 1, BOOLEAN, DICTIONARY, PICTURE, FORMAT, BLOCK, SAMPLE, OBJECT } is;
 	double number;
-	const void *keys[8], *values[8];
+	const void *keys[16], *values[16];
 	OSType pixels;
 	int width, height, locks;
 	uint8_t bytes[64];
@@ -100,7 +100,7 @@ CFDictionaryGetValue(const void *d, const void *key)
 {
 	const struct thing *t = d;
 
-	for (int i = 0; i < 8 && t->keys[i] != NULL; i++) {
+	for (int i = 0; i < 16 && t->keys[i] != NULL; i++) {
 		if (strcmp(t->keys[i], key) == 0) {
 			return t->values[i];
 		}
@@ -118,6 +118,25 @@ CFDictionarySetValue(struct thing *t, const void *key, const void *value)
 	}
 	t->keys[i] = key;
 	t->values[i] = value;
+}
+#define CFMutableDictionaryRef struct thing *
+#define CFDictionaryCreate(a, k, v, n, kc, vc)  ((const void *)make(DICTIONARY))
+static struct thing *
+CFDictionaryCreateMutableCopy(CFAllocatorRef a, CFIndex most, const void *d)
+{
+	struct thing *t = make(DICTIONARY);
+
+	(void)a; (void)most;
+	memcpy(t->keys, ((const struct thing *)d)->keys, sizeof(t->keys));
+	memcpy(t->values, ((const struct thing *)d)->values, sizeof(t->values));
+	return t;
+}
+static void
+CFDictionaryAddValue(struct thing *t, const void *key, const void *value)
+{
+	if (CFDictionaryGetValue(t, key) == NULL) {
+		CFDictionarySetValue(t, key, value);
+	}
 }
 
 /* ---- CoreMedia, CoreVideo ---- */
@@ -168,6 +187,7 @@ CMBlockBufferReplaceDataBytes(const void *from, CMBlockBufferRef b, size_t at, s
 	return 0;
 }
 
+static int h264_formats;
 static OSStatus
 CMVideoFormatDescriptionCreateFromHEVCParameterSets(const void *a, size_t n, const uint8_t *const *sets, const size_t *sizes,
     int length, const void *e, CMVideoFormatDescriptionRef *out)
@@ -183,6 +203,14 @@ CMVideoFormatDescriptionCreateFromHEVCParameterSets(const void *a, size_t n, con
 	}
 	*out = f;
 	return 0;
+}
+
+static OSStatus
+CMVideoFormatDescriptionCreateFromH264ParameterSets(const void *a, size_t n, const uint8_t *const *sets, const size_t *sizes,
+    int length, CMVideoFormatDescriptionRef *out)
+{
+	h264_formats++;
+	return CMVideoFormatDescriptionCreateFromHEVCParameterSets(a, n, sets, sizes, length, NULL, out);
 }
 
 static OSStatus
@@ -302,7 +330,17 @@ in_encode(CMBaseObjectRef o, void *f, CVPixelBufferRef p, CMTime a, CMTime b, CF
 	return 0;
 }
 static OSStatus in_complete(CMBaseObjectRef o, CMTime t) { (void)o; (void)t; inner_completes++; return 0; }
-static OSStatus in_supported(CMBaseObjectRef o, CFDictionaryRef *d) { (void)o; *d = "all"; return 0; }
+static OSStatus
+in_supported(CMBaseObjectRef o, CFDictionaryRef *d)
+{
+	struct thing *t = make(DICTIONARY);
+
+	(void)o;
+	CFDictionarySetValue(t, "AverageBitRate", kCFBooleanTrue);
+	CFDictionarySetValue(t, "RealTime", kCFBooleanTrue);
+	*d = t;
+	return 0;
+}
 static const struct base_class in_base = { 1, 8, NULL, in_invalidate, NULL, NULL, in_copy, in_set, NULL, NULL, NULL };
 static struct encoder_class in_derived = { 3, in_start, in_encode, in_complete, in_supported, { NULL } };
 static const struct vtable in_table = { NULL, &in_base, &in_derived };
@@ -319,7 +357,8 @@ object(CFAllocatorRef a, const struct vtable *table, const void *id, CMBaseObjec
 	*out = (CMBaseObjectRef)t;
 	return 0;
 }
-static OSStatus in_create(CMVideoCodecType c, CFAllocatorRef a, CMBaseObjectRef *o) { CHECK(c == 'hvc1'); return object(a, &in_table, NULL, o); }
+static CMVideoCodecType kind = 'hvc1';
+static OSStatus in_create(CMVideoCodecType c, CFAllocatorRef a, CMBaseObjectRef *o) { CHECK(c == kind); return object(a, &in_table, NULL, o); }
 static void *storage(CMBaseObjectRef o) { return ((struct thing *)o)->storage; }
 static const struct vtable *table_of(CMBaseObjectRef o) { return ((struct thing *)o)->table; }
 static const void *class_id(void) { return NULL; }
@@ -362,9 +401,9 @@ static struct thing *picture;
 static void
 begin(void)
 {
-	create_fn create = (create_fn)hakios_video_encoder((void *)in_create);
+	create_fn create = (create_fn)hakios_video_encoder(kind, (void *)in_create);
 
-	CHECK(create('hvc1', NULL, &o) == 0 && o != NULL);
+	CHECK(create(kind, NULL, &o) == 0 && o != NULL);
 	v = table_of(o);
 	CHECK(v->derived->start_session(o, (void *)0x5e55, (CMVideoDimensions){ 1920, 1080 }, NULL) == 0);
 	picture = make(PICTURE);
@@ -379,8 +418,9 @@ set(const char *key, double n)
 	struct thing *number = make(NUMBER);
 
 	number->number = n;
-	/* (Apple's answer is what is given back) */
-	CHECK(v->base->set_property(o, key, number) == -12900);
+	/* (Apple's answer is what is given back, but for what iOS recommends) */
+	CHECK(v->base->set_property(o, key, number) == (strcmp(key, "ExpectedFrameRate") == 0 ||
+	    strcmp(key, "MaxKeyFrameIntervalDuration") == 0 || strcmp(key, "Priority") == 0 ? 0 : -12900));
 	CFRelease(number);
 }
 
@@ -428,7 +468,11 @@ video(void)
 	CHECK(v->derived->complete_frames(o, kCMTimeInvalid) == 0);
 	CHECK(inner_frames == 0 && inner_completes == 0);
 	CHECK(v->base->copy_property(o, "Key", NULL, &copied) == 0 && strcmp(copied, "Key") == 0);
-	CHECK(v->derived->copy_supported(o, &supported) == 0 && strcmp(supported, "all") == 0);
+	CHECK(v->derived->copy_supported(o, &supported) == 0 && CFDictionaryGetValue(supported, "AverageBitRate") == kCFBooleanTrue &&
+	    CFDictionaryGetValue(supported, "RealTime") == kCFBooleanTrue && CFDictionaryGetValue(supported, "Priority") != NULL &&
+	    CFDictionaryGetValue(supported, "Quality") == NULL);
+	CFRelease(supported);
+	set("Priority", 80);
 	/* one that is lost is said, and the next goes on */
 	lose = 1;
 	CHECK(encode(60, NULL) == ERR_MALFUNCTION && emitted == 3);
@@ -477,10 +521,32 @@ nothing_said(void)
 	end();
 }
 
+/* H.264 is a video whether its rate was said or not, and its description is H.264's */
+static void
+h264(void)
+{
+	kind = 'avc1';
+	begin();
+	CHECK(encode(0, NULL) == 0 && encode(20, NULL) == 0 && emitted == 2 && !got.sync && inner_frames == 0);
+	CHECK(shape_[0] == MOVIE_H264 && shape_[3] == 30 && shape_[5] == 30 && h264_formats == 1);
+	end();
+}
+
+static void
+h264_each_alone(void)
+{
+	kind = 'avc1';
+	begin();
+	v->base->set_property(o, "AllowTemporalCompression", kCFBooleanFalse);
+	set("Quality", 0.85);
+	CHECK(encode(0, NULL) == 0 && emitted == 1 && shape_[0] == MOVIE_H264 && shape_[5] == 1 && shape_[7] == 0);
+	end();
+}
+
 static void
 another_ios(void)
 {
-	create_fn create = (create_fn)hakios_video_encoder((void *)in_create);
+	create_fn create = (create_fn)hakios_video_encoder(kind, (void *)in_create);
 
 	in_derived.copy_supported = NULL;
 	CHECK(create('hvc1', NULL, &o) == 0 && table_of(o) == &in_table);
@@ -494,7 +560,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } all[] = {
 		{ "video", video }, { "photograph", photograph }, { "still", still }, { "each_alone", each_alone }, { "ten_bits", ten_bits },
 		{ "other_size", other_size }, { "no_window", no_window }, { "refused", refused }, { "nothing_said", nothing_said },
-		{ "another_ios", another_ios },
+		{ "h264", h264 }, { "h264_each_alone", h264_each_alone }, { "another_ios", another_ios },
 	};
 
 	for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
