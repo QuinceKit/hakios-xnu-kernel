@@ -88,6 +88,7 @@ thread_call_t thread_call_allocate(thread_call_func_t func, thread_call_param_t 
 #define THREAD_CALL_PRIORITY_HIGH       0
 #define THREAD_CALL_PRIORITY_KERNEL     1
 #define thread_call_allocate_with_options(func, p0, priority, options) thread_call_allocate((func), (p0))
+bool thread_call_enter(thread_call_t call);
 bool thread_call_enter_delayed(thread_call_t call, uint64_t deadline);
 bool thread_call_cancel(thread_call_t call);
 

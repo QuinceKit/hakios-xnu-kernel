@@ -710,6 +710,12 @@ thread_call_enter_delayed(thread_call_t call, uint64_t deadline)
 }
 
 bool
+thread_call_enter(thread_call_t call)
+{
+	return thread_call_enter_delayed(call, 0);
+}
+
+bool
 thread_call_cancel(thread_call_t call)
 {
 	pthread_mutex_lock(&call->lock);

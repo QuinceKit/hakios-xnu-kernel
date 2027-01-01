@@ -59,6 +59,9 @@ print_memory_map(void)
  * at its first look at it. A phone is not asked: its firmware may leave the place it reserved out of its map. 0, with
  * what is needed said, when the payload is not (all) there.
  */
+#ifndef PAYLOAD_THERE          /* (a test has it elsewhere) */
+#define PAYLOAD_THERE   ((const struct payload_header *)PAYLOAD_BASE)
+#endif
 static int
 memory_reaches_payload(void)
 {
@@ -83,7 +86,7 @@ memory_reaches_payload(void)
 		return 1;
 	}
 	if (low <= PAYLOAD_BASE && top >= end) {
-		const struct payload_header *ph = (const struct payload_header *)PAYLOAD_BASE;
+		const struct payload_header *ph = PAYLOAD_THERE;
 
 		/* (one that says it is larger than any is parse_payload()'s to refuse) */
 		if (ph->magic != PAYLOAD_MAGIC || ph->size > PAYLOAD_MAX_SIZE - sizeof(*ph) || top >= end + ph->size) {

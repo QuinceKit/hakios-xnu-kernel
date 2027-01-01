@@ -7,13 +7,11 @@
  *
  *   loader_window_test SCENARIO      one scenario a process: the window is chosen once
  */
-#define _GNU_SOURCE
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 
 #include "efi.h"
 
@@ -34,6 +32,9 @@ print(const char *format, ...)
 #include "src/xnu.h"
 #include "src/base.c"
 #include "src/payload.c"
+/* (a host program may have nothing at the payload's own address: the sanitizers' memory is there) */
+static struct payload_header payload_there;
+#define PAYLOAD_THERE   (&payload_there)
 #include "src/window.c"
 
 #undef memset
@@ -366,14 +367,9 @@ format_lines(void)
 static void
 short_of_the_payload(void)
 {
-	struct payload_header *ph = mmap((void *)PAYLOAD_BASE, 4096, PROT_READ | PROT_WRITE,
-	    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	struct payload_header *ph = &payload_there;
 
 	BS = &services;
-	CHECK(ph == (void *)PAYLOAD_BASE, "the payload's place in this program");
-	if (ph != (void *)PAYLOAD_BASE) {
-		return;
-	}
 	range(EfiConventionalMemory, 1 * GB, 3 * GB);
 	CHECK(memory_reaches_payload() == 0 && strstr(said, "NOT ENOUGH MEMORY") != NULL, "2 GB end before it: %s", said);
 	said[0] = 0;
