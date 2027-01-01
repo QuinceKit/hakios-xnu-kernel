@@ -25,6 +25,8 @@
 #include <IOKit/IOUserClient.h>
 #include <mach/mach_vm.h>
 #include <mach/vm_region.h>
+#include <kern/task.h>
+#include <kern/thread_call.h>
 #include <sys/proc.h>
 #include <sys/proc_private.h>
 #include <sys/vnode.h>
@@ -108,6 +110,63 @@ windowMapped(uint64_t at, uint64_t bytes)
 
 	OSSafeReleaseNULL(memory);
 	return map != NULL ? (void *) map->getVirtualAddress() : NULL;
+}
+
+/*
+ * Which program is in front, for the host's program, which puts an app's pictures on the screen: an app in the background
+ * could otherwise draw over the one in front. iOS says it to the kernel already: runningboardd gives each app a role on
+ * the GPU, "focal" for the one in front alone, and takes it away when it goes (setpriority(PRIO_DARWIN_GPU),
+ * bsd/kern/kern_resource.c). That takes an entitlement, and no program can set its own. The other signs of it will not do: an
+ * app may set its Darwin role itself (PRIO_DARWIN_ROLE), and one that plays music in the background has the memory priority
+ * of the one in front (com.apple.mediaexperience.plist in /System/Library/LifecyclePolicy/DomainAttributes).
+ *
+ * XNU tells nobody when a role changes, so it is looked at ten times a second while any program but the window server has a
+ * slot: a few words read, and written only when they change. Nothing is done for a picture.
+ */
+#define ROLES_EVERY_MS  100
+
+static thread_call_t gHostRolesCall;
+static bool gHostRolesWatched;                  /* the call is on its way */
+
+static uint32_t
+roleOf(uint32_t owner)
+{
+	proc_t process = proc_find((int) owner);
+	uint32_t role;
+
+	if (process == NULL) {
+		return 0;
+	}
+	role = task_get_gpu_role(proc_task(process));
+	proc_rele(process);
+	return role;
+}
+
+/* (with the lock) */
+static void
+rolesSay(void)
+{
+	bool any = false;
+	uint64_t deadline;
+
+	host_slot_roles(gHostClients, gHostPage, roleOf);
+	for (unsigned i = 0; i < HOST_SLOTS; i++) {
+		any |= gHostClients[i] != NULL && gHostPage->given[i].screen == 0;
+	}
+	if (any && !gHostRolesWatched && gHostRolesCall != NULL) {
+		gHostRolesWatched = true;
+		clock_interval_to_deadline(ROLES_EVERY_MS, kMillisecondScale, &deadline);
+		thread_call_enter_delayed(gHostRolesCall, deadline);
+	}
+}
+
+static void
+rolesLook(thread_call_param_t, thread_call_param_t)
+{
+	IOLockLock(gHostLock);
+	gHostRolesWatched = false;
+	rolesSay();
+	IOLockUnlock(gHostLock);
 }
 
 /* the references to the VM object that is mapped there; more than there can be if it is not known */
@@ -201,6 +260,7 @@ HakiosHostGPUUserClient::clientClose(void)
 	IOLockLock(gHostLock);
 	fClosed = true;
 	host_slot_leave(gHostClients, gHostPage->given, this);
+	rolesSay();
 	IOLockUnlock(gHostLock);
 	if (!isInactive()) {
 		terminate();
@@ -275,6 +335,7 @@ HakiosHostGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			host_slot_leave(gHostClients, gHostPage->given, this);
 			rc = kIOReturnNoMemory;
 		}
+		rolesSay();
 	}
 	IOLockUnlock(gHostLock);
 	args->scalarOutput[0] = (uint64_t) slot;
@@ -350,6 +411,7 @@ HakiosHostGPUStart(void)
 	gHostSize = window[1];
 	findHostScreen();
 	gHostLock = IOLockAlloc();
+	gHostRolesCall = thread_call_allocate(rolesLook, NULL);
 	gHostPage = (struct host_page *) windowMapped(0, PAGE_SIZE);
 	service = OSTypeAlloc(HakiosHostGPU);
 	if (gHostLock == NULL || gHostPage == NULL || resources == NULL || service == NULL || !service->init() ||
@@ -361,7 +423,9 @@ HakiosHostGPUStart(void)
 	/* (what a device before this one left in the file) */
 	for (unsigned i = 0; i < HOST_SLOTS; i++) {
 		gHostPage->given[i].owner = gHostPage->given[i].screen = 0;
+		gHostPage->role[i] = 0;
 	}
+	gHostPage->roles_known = 0;
 	if (service->start(resources)) {
 		IOLog("HakiosHostGPU: memory shared with the host at %#llx, %llu bytes\n", window[0], window[1]);
 	} else {

@@ -43,6 +43,7 @@ places(void)
 	/* (as metal-gpu works it out for the window iosemu makes) */
 	CHECK(host_slot_size(512ull << 20) == (((480ull << 20) - 16384) / 9 & ~16383ull));
 	CHECK(offsetof(struct host_page, given) == 272 && sizeof(struct host_given) == 16);
+	CHECK(offsetof(struct host_page, roles_known) == 416 && offsetof(struct host_page, role) == 420);
 	CHECK(sizeof(struct host_page) <= 4096);
 }
 
@@ -130,6 +131,35 @@ screen(void)
 	CHECK(give(5, true) == 0 && given[0].screen == 0);
 }
 
+/* each program's role is its own: not one before it had any, nor of the one that had the slot before */
+static uint32_t role_by_owner[200];
+static uint32_t role_of(uint32_t owner) { return role_by_owner[owner]; }
+
+static void
+roles(void)
+{
+	static struct host_page page;
+
+	host_slot_roles(clients, &page, role_of);
+	CHECK(page.roles_known == 0);
+	CHECK(host_slot_give(clients, page.given, &who[0], 100, false, unused) == 0);
+	CHECK(host_slot_give(clients, page.given, &who[1], 101, false, unused) == 1);
+	host_slot_roles(clients, &page, role_of);
+	CHECK(page.roles_known == 0 && page.role[0] == 0);
+	role_by_owner[100] = 2;
+	role_by_owner[101] = 7;
+	role_by_owner[0] = 7;                           /* (nobody's slot is not asked about) */
+	host_slot_roles(clients, &page, role_of);
+	CHECK(page.roles_known == 1 && page.role[0] == 2 && page.role[1] == 7 && page.role[2] == 0);
+	/* the one in front ends, and another gets its slot */
+	host_slot_leave(clients, page.given, &who[1]);
+	host_slot_roles(clients, &page, role_of);
+	CHECK(page.role[1] == 0 && page.roles_known == 1);
+	CHECK(host_slot_give(clients, page.given, &who[2], 102, false, unused) == 1);
+	host_slot_roles(clients, &page, role_of);
+	CHECK(page.role[1] == 0 && page.role[0] == 2);
+}
+
 /* any order of all this: never two with one slot, two with the screen, or a slot that is still in use given out */
 static void
 any_order(void)
@@ -171,7 +201,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "places", places }, { "alone", alone }, { "empty", empty }, { "kept_memory", kept_memory },
-		{ "screen", screen }, { "any_order", any_order },
+		{ "screen", screen }, { "roles", roles }, { "any_order", any_order },
 	};
 	const size_t count = sizeof(scenarios) / sizeof(scenarios[0]);
 

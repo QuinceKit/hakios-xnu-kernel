@@ -40,7 +40,7 @@ is, as `./bench` does on a phone (`BENCH_IDENTITY`), for a loader built without 
 | Keyboard, tablet | virtio input devices, which the kernel's input path takes. |
 | Sound | A virtio sound device (`--audio`): `/dev/hakios-audio`, 48 kHz, two channels of 16 bits. |
 | Disks | The root from the payload's RAM disk (`/dev/md0`); a second image on the virtio block device (`/dev/rvblk0`). |
-| Memory shared with the host | `--host-gpu FILE`: QEMU's ivshmem device (PCI), of which the kernel gives each program one slot of its own, empty, through the IOKit service `HakiosHostGPU` (`drivers/iokit/host_slots.h`); the words about the screen only iOS's window server. |
+| Memory shared with the host | `--host-gpu FILE`: QEMU's ivshmem device (PCI), of which the kernel gives each program one slot of its own, empty, through the IOKit service `HakiosHostGPU` (`drivers/iokit/host_slots.h`); the words about the screen only iOS's window server. The kernel also says there which role iOS gives each program on the GPU, so that the host shows only the one in front. |
 | Camera | `camera_virtual=1` with `--host-gpu FILE`: `/dev/hakios-camera`, whose frames a program of the host writes into the last 10 MB of that memory (`include/board/virtual_camera.h`); dark frames without one. It passes host tests, and iOS's Camera app was seen on it in QEMU: about 15 frames a second, and a photo taken. The frames are as a phone's sensor gives them, on their side. |
 | Touch, on an emulated processor | `attention_limit=1`: iOS's window server tells AttentionAwareness of one finger event in five seconds only, and keeps no record of them for analytics; each cost it more than the touch itself (`userland/userland/src/inject.c`). |
 

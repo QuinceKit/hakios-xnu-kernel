@@ -102,6 +102,9 @@ efi_main(efi_handle image, efi_system_table *st)
 	install_exception_hook();
 	wdt_arm();
 
+	if (PLAT == &platform_qemu_virt && on_qemu() && !memory_reaches_payload()) {
+		reboot();                       /* (with -no-reboot, as qemu-kernel.sh has it, QEMU ends) */
+	}
 	int have_payload = parse_payload(&pi, 0);
 	/* ABL/U-Boot may start the loader without an XNUP payload. That is a
 	 * recoverable packaging or transfer error, not a reason to cold-reset the

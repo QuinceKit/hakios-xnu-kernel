@@ -7,11 +7,13 @@
  *
  *   loader_window_test SCENARIO      one scenario a process: the window is chosen once
  */
+#define _GNU_SOURCE
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "efi.h"
 
@@ -360,6 +362,37 @@ format_lines(void)
 	CHECK(strcmp(text, "ab") == 0, "a '%%' at the end: nothing read after it: \"%s\"", text);
 }
 
+/* QEMU puts the payload at its address whatever memory the machine has: short of that, or of the payload's end, is said */
+static void
+short_of_the_payload(void)
+{
+	struct payload_header *ph = mmap((void *)PAYLOAD_BASE, 4096, PROT_READ | PROT_WRITE,
+	    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+
+	BS = &services;
+	CHECK(ph == (void *)PAYLOAD_BASE, "the payload's place in this program");
+	if (ph != (void *)PAYLOAD_BASE) {
+		return;
+	}
+	range(EfiConventionalMemory, 1 * GB, 3 * GB);
+	CHECK(memory_reaches_payload() == 0 && strstr(said, "NOT ENOUGH MEMORY") != NULL, "2 GB end before it: %s", said);
+	said[0] = 0;
+	ranges[0].to = 7 * GB;
+	CHECK(memory_reaches_payload() == 1 && said[0] == 0, "6 GB, and nothing in its place: parse_payload()'s to say");
+	ph->magic = PAYLOAD_MAGIC;
+	ph->size = 32 * MB;
+	ranges[0].to = PAYLOAD_BASE + 33 * MB;
+	CHECK(memory_reaches_payload() == 1 && said[0] == 0, "all of it is there");
+	ranges[0].to = PAYLOAD_BASE + 32 * MB;
+	CHECK(memory_reaches_payload() == 0 && said[0] != 0, "its end is not");
+	said[0] = 0;
+	ranges[0].to = 3 * GB;
+	range(11, 0xF0000000ULL, 0xF0000000ULL + 256 * MB);
+	CHECK(memory_reaches_payload() == 0, "registers in its place are no memory");
+	map_status = EFI_BUFFER_TOO_SMALL;
+	CHECK(memory_reaches_payload() == 1, "no map: as without this look");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -370,6 +403,7 @@ main(int argc, char **argv)
 		{ "longer_descriptors", longer_descriptors }, { "nothing_free", nothing_free }, { "firmware_says_no", firmware_says_no },
 		{ "no_low_memory", no_low_memory }, { "forced_base", forced_base }, { "up_to_the_payload", up_to_the_payload },
 		{ "payload_in_the_middle", payload_in_the_middle }, { "ends_in_the_payload", ends_in_the_payload }, { "memory_map_said", memory_map_said },
+		{ "short_of_the_payload", short_of_the_payload },
 	};
 
 	if (argc < 2) {

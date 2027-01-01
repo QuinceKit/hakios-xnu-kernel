@@ -53,6 +53,51 @@ print_memory_map(void)
 	}
 }
 
+/*
+ * Whether the memory of a machine with one block of RAM, as QEMU's is, goes on to the payload's end. QEMU puts the payload
+ * at a fixed address whatever memory it was given, and drops without a word what is past the end: the loader then faulted
+ * at its first look at it. A phone is not asked: its firmware may leave the place it reserved out of its map. 0, with
+ * what is needed said, when the payload is not (all) there.
+ */
+static int
+memory_reaches_payload(void)
+{
+	static uint8_t map_buf[65536];
+	uint64_t map_size = sizeof(map_buf), map_key, desc_size;
+	uint32_t desc_ver;
+	uint64_t low = ~0ULL, top = 0, end = PAYLOAD_BASE + sizeof(struct payload_header), need;
+
+	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+		return 1;                       /* (not known: as it was without this look) */
+	}
+	for (uint64_t off = 0; off < map_size; off += desc_size) {
+		const efi_memory_descriptor *d = (const efi_memory_descriptor *)(map_buf + off);
+
+		/* loader, boot services, runtime, free; ACPI's: RAM, whoever has it. Not reserved ranges or registers */
+		if ((d->type >= 1 && d->type <= 7) || d->type == 9 || d->type == 10) {
+			low = d->phys_start < low ? d->phys_start : low;
+			top = d->phys_start + (d->pages << 12) > top ? d->phys_start + (d->pages << 12) : top;
+		}
+	}
+	if (top == 0) {
+		return 1;
+	}
+	if (low <= PAYLOAD_BASE && top >= end) {
+		const struct payload_header *ph = (const struct payload_header *)PAYLOAD_BASE;
+
+		/* (one that says it is larger than any is parse_payload()'s to refuse) */
+		if (ph->magic != PAYLOAD_MAGIC || ph->size > PAYLOAD_MAX_SIZE - sizeof(*ph) || top >= end + ph->size) {
+			return 1;
+		}
+	}
+	need = low < PAYLOAD_BASE ? (PAYLOAD_BASE + PAYLOAD_MAX_SIZE - low + 0xFFFFF) >> 20 : 0;
+	print("NOT ENOUGH MEMORY: the payload (the kernel and its disks) belongs at %x, and this machine's memory is %x..%x\n",
+	    PAYLOAD_BASE, low, top);
+	print("give the machine %d MB of memory or more (QEMU's -m, QEMU_MEMORY of tools/qemu-kernel.sh); it has %d. iOS itself wants more "
+	    "than 4096\n", need, (top - low) >> 20);
+	return 0;
+}
+
 #define LOW_DMA_SIZE        0x8000000ULL    /* 128 MB: the sound (64 KiB), the Wi-Fi chip's firmware, its memory and rings, the driver's buffers (124 MB from 4 MB on; 60 ran out before the first receive buffers: run wifi22) */
 static uint64_t low_dma;
 

@@ -10,6 +10,8 @@
  *   the computer's program sees that number, drops what it had for the slot, empties its memory and answers in `taken`;
  *   only then the kernel maps the slot (host_slot_ready).
  *
+ * The kernel says there too which program is in front (`role`), for the computer's program to show no other's pictures.
+ *
  * Plain C over the words of that page, for the test (workbench/host_slots_test.c). The caller has a lock.
  */
 #ifndef HOST_SLOTS_H
@@ -36,6 +38,13 @@ struct host_page {
 	uint32_t        magic, slot_size, beat, life;
 	char            gpu[256];
 	struct host_given given[HOST_SLOTS];
+	/*
+	 * The role iOS gives each slot's program on the GPU (PRIO_DARWIN_GPU_*, sys/resource_private.h): 7, in front; 6, to be
+	 * seen; 3 and 2, in the background; 0, none was given, or nobody has the slot. 1 in `roles_known` once a program had one:
+	 * before that, and with a kernel older than these words, whose page has zeros here, nobody knows who is in front.
+	 */
+	uint32_t        roles_known;
+	uint32_t        role[HOST_SLOTS];
 };
 
 /* the bytes of a slot in a window of `size`; 0: it is too small for any */
@@ -110,6 +119,25 @@ host_slot_leave(const void *clients[HOST_SLOTS], struct host_given *given, const
 		clients[slot] = NULL;
 		given[slot].screen = 0;
 		__atomic_store_n(&given[slot].owner, 0, __ATOMIC_RELEASE);
+	}
+}
+
+/*
+ * Says each program's role, as `role_of` has it of a process number. Called now and then, and whenever a slot changed
+ * hands: the next program is not to have the last one's. Only what changed is written.
+ */
+static inline void
+host_slot_roles(const void *const clients[HOST_SLOTS], struct host_page *page, uint32_t (*role_of)(uint32_t owner))
+{
+	for (int i = 0; i < HOST_SLOTS; i++) {
+		uint32_t role = clients[i] != NULL ? role_of(page->given[i].owner) : 0;
+
+		if (page->role[i] != role) {
+			__atomic_store_n(&page->role[i], role, __ATOMIC_RELEASE);
+		}
+		if (role != 0 && page->roles_known == 0) {
+			__atomic_store_n(&page->roles_known, 1, __ATOMIC_RELEASE);
+		}
 	}
 }
 
