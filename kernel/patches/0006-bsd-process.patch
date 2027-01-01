@@ -1418,6 +1418,46 @@ diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_
  
  /*
   * Take a (redacted) zprint snapshot along with the jetsam snapshot.
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -90,6 +90,7 @@
+ #include <sys/vadvise.h>
+ #include <sys/trace.h>
+ #include <sys/mman.h>
++#include <sys/sysctl.h>
+ #include <sys/conf.h>
+ #include <sys/stat.h>
+ #include <sys/ubc.h>
+@@ -1383,6 +1384,16 @@ madvise_sanitize(
+ 	           user_map, VM_SANITIZE_FLAGS_SIZE_ZERO_FALLTHROUGH, start, end, size);
+ }
+ 
++/*
++ * Boot argument keep_reusable=1: pages an allocator offers back (MADV_FREE_REUSABLE) stay as they are. Taking them, and
++ * making them usable again at the next malloc(), changes page tables and empties the processors' TLBs each time. In an
++ * emulator that is dear: iOS 26's home screen needed a tenth less of the processors without it while its pages were dragged.
++ * It costs memory, which is not taken back. Not to be changed while programs run: pages marked before would stay marked,
++ * and could be taken from a program that uses them again.
++ */
++static TUNABLE(int, keep_reusable, "keep_reusable", 0);
++SYSCTL_INT(_kern, OID_AUTO, keep_reusable, CTLFLAG_RD | CTLFLAG_LOCKED, &keep_reusable, 0, "pages offered back are left as they are");
++
+ int
+ madvise(__unused proc_t p, struct madvise_args *uap, __unused int32_t *retval)
+ {
+@@ -1463,6 +1474,11 @@ madvise(__unused proc_t p, struct madvise_args *uap, __unused int32_t *retval)
+ 	}
+ #endif /* __arm64__ */
+ 
++	if (keep_reusable && (new_behavior == VM_BEHAVIOR_REUSABLE || new_behavior == VM_BEHAVIOR_REUSE ||
++	    new_behavior == VM_BEHAVIOR_CAN_REUSE)) {
++		return 0;               /* (advice may be left untaken: the pages keep what is in them) */
++	}
++
+ 	result = mach_vm_behavior_set(user_map, start, size, new_behavior);
+ 	switch (result) {
+ 	case KERN_SUCCESS:
 diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
 --- a/bsd/kern/kern_newsysctl.c
 +++ b/bsd/kern/kern_newsysctl.c
@@ -1596,13 +1636,25 @@ diff --git a/bsd/kern/lockdown_mode.c b/bsd/kern/lockdown_mode.c
 diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
 --- a/bsd/kern/mach_loader.c
 +++ b/bsd/kern/mach_loader.c
-@@ -1342,7 +1342,10 @@ parse_machfile(
+@@ -209,6 +209,10 @@ static const load_result_t load_result_null = {
+ /*
+  * Prototypes of static functions.
+  */
++#if !(DEVELOPMENT || DEBUG)
++static TUNABLE(bool, static_programs, "static_programs", false);
++#endif
++
+ static load_return_t
+ parse_machfile(
+ 	struct vnode            *vp,
+@@ -1342,7 +1346,11 @@ parse_machfile(
  		} else {
  			/* Check properties of static executables (disallowed except for development) */
  #if !(DEVELOPMENT || DEBUG)
 -			return LOAD_FAILURE;
-+			/* hakios: but for process 1 -- a port's first init, as QEMU's (tools/qemu-init/), is static */
-+			if (proc_getpid(p) != 1) {
++			/* hakios: but for process 1 -- a port's first init, as QEMU's (tools/qemu-init/), is static -- and with the
++			 * boot argument static_programs=1, for the SSH server and the shell of an emulated device */
++			if (proc_getpid(p) != 1 && !static_programs) {
 +				return LOAD_FAILURE;
 +			}
  #endif
